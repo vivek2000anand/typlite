@@ -3,6 +3,7 @@ name = "typlite"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight local Typst editor with live preview and bidirectional jump"
+license-file = "LICENSE"
 
 [dependencies]
 # Core Typst compiler & tooling (in-process compilation, SVG preview, PDF export, bidirectional jump)

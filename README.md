@@ -149,4 +149,4 @@ All UI features communicate with the Rust backend over a local loopback `axum` s
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT + NO CLAUDE License (`LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).
