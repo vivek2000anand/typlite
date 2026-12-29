@@ -1,0 +1,44 @@
+[package]
+name = "typlite"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight local Typst editor with live preview and bidirectional jump"
+
+[dependencies]
+# Core Typst compiler & tooling (in-process compilation, SVG preview, PDF export, bidirectional jump)
+typst = "0.15"
+typst-ide = "0.15"
+typst-kit = { version = "0.15", default-features = false, features = ["embedded-fonts", "scan-fonts", "system-packages", "universe-packages", "system-downloader"] }
+typst-layout = "0.15"
+typst-pdf = "0.15"
+typst-svg = "0.15"
+
+# Native lightweight desktop window (WebView2 on Windows) + native file dialogs
+tao = "0.34"
+wry = "0.53"
+rfd = "0.15"
+
+# Local loopback HTTP + WebSocket server for editor <-> Rust bridge
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+futures-util = "0.3"
+
+# File watching, serialization, utilities
+notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+open = "5"
+mime_guess = "2"
+comemo = "0.5"
+ecow = "0.2"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = false
+strip = "symbols"
+
+[patch.crates-io]
+stacker = { path = "crates/stacker-shim" }

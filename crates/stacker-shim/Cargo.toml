@@ -1,0 +1,8 @@
+[package]
+name = "stacker"
+version = "0.1.25"
+edition = "2021"
+description = "Pure-Rust stacker shim for zero-C-compiler Windows GNU builds (Typst runs on a 64 MiB OS stack)"
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F2D3A"/>
+      <stop offset="55%" stop-color="#14495A"/>
+      <stop offset="100%" stop-color="#1A6577"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <!-- Squircle background -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="4"/>
+  <!-- Split pane subtle vertical guide -->
+  <line x1="128" y1="48" x2="128" y2="208" stroke="rgba(255,255,255,0.12)" stroke-width="3" stroke-linecap="round"/>
+  <!-- Stylized Typst 'T' crossbar + stem -->
+  <path d="M56 76 H178 C186 76 192 82 192 90 C192 98 186 104 178 104 H134 V186 C134 195 127 202 118 202 C109 202 102 195 102 186 V104 H56 C48 104 42 98 42 90 C42 82 48 76 56 76 Z" fill="#F8FAFC"/>
+  <!-- Right-side mini typeset lines (representing live PDF preview) -->
+  <rect x="150" y="126" width="54" height="10" rx="5" fill="url(#accent)"/>
+  <rect x="150" y="148" width="44" height="10" rx="5" fill="rgba(248,250,252,0.55)"/>
+  <rect x="150" y="170" width="52" height="10" rx="5" fill="rgba(248,250,252,0.35)"/>
+  <!-- Sync pulse dot -->
+  <circle cx="196" cy="88" r="11" fill="url(#accent)"/>
+</svg>

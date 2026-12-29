@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Typlite</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Application Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle Sidebar (Ctrl+\)">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+            <line x1="6" y1="2.5" x2="6" y2="13.5"/>
+          </svg>
+        </button>
+
+        <div class="brand">
+          <img src="/icon.svg" alt="Typlite" class="brand-icon" />
+          <span class="brand-name">Typlite</span>
+        </div>
+
+        <div class="dropdown" id="project-dropdown">
+          <button id="btn-project-menu" class="project-pill" title="Switch or create Typst project">
+            <span id="project-name">Loading...</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M3 4.5L6 7.5L9 4.5"/>
+            </svg>
+          </button>
+          <div class="dropdown-menu" id="project-menu">
+            <button class="menu-item" id="menu-open-folder">Open Project Folder…</button>
+            <button class="menu-item" id="menu-new-project">New Paper from Template…</button>
+            <button class="menu-item" id="menu-reveal-project">Reveal Folder in Explorer</button>
+            <div class="menu-divider"></div>
+            <div class="menu-label">Recent Projects</div>
+            <div id="recent-projects-list"></div>
+          </div>
+        </div>
+
+        <div id="compile-status" class="status-pill status-idle" title="Click to view compiler diagnostics">
+          <span class="status-dot"></span>
+          <span id="compile-status-text">Ready</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-save" class="btn btn-subtle" title="Save Current File (Ctrl+S)">
+          <span>Save</span>
+          <span id="save-dot" class="dirty-dot hidden"></span>
+        </button>
+
+        <div class="btn-group">
+          <button id="btn-build" class="btn btn-primary" title="Compile & Write PDF (Ctrl+B)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M8 2v8M5 7l3 3 3-3M3 13h10"/>
+            </svg>
+            <span>Build PDF</span>
+          </button>
+          <div class="dropdown" id="build-dropdown">
+            <button id="btn-build-menu" class="btn btn-primary btn-split-caret" title="More build options">
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M3 4.5L6 7.5L9 4.5"/>
+              </svg>
+            </button>
+            <div class="dropdown-menu dropdown-menu-right" id="build-menu">
+              <button class="menu-item" id="menu-build-embedded">Build PDF (Embedded Typst)</button>
+              <button class="menu-item" id="menu-build-cli">Build PDF (System `typst` CLI)</button>
+              <div class="menu-divider"></div>
+              <button class="menu-item" id="menu-open-pdf">Open Built PDF Externally</button>
+              <button class="menu-item" id="menu-reveal-pdf">Reveal Built PDF in Explorer</button>
+            </div>
+          </div>
+        </div>
+
+        <button id="btn-env" class="env-pill" title="Typst version, packages, folders, fonts & Git status">
+          <span class="env-badge-dot"></span>
+          <span id="env-version-label">Typst …</span>
+          <span id="env-git-chip" class="git-chip hidden"></span>
+        </button>
+
+        <button id="btn-settings" class="icon-btn" title="Project & Editor Settings">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="2.3"/>
+            <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>
+          </svg>
+        </button>
+
+        <button id="btn-theme" class="icon-btn" title="Toggle Light / Dark Theme">
+          <svg id="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="3"/>
+            <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
+          </svg>
+          <svg id="icon-moon" class="hidden" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <main class="workspace" id="workspace">
+      <!-- Left Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-tabs">
+          <button class="sidebar-tab active" data-tab="files">Files</button>
+          <button class="sidebar-tab" data-tab="images">Images</button>
+          <button class="sidebar-tab" data-tab="outline">Outline</button>
+        </div>
+
+        <!-- Files Tab -->
+        <section class="sidebar-panel active" id="panel-files">
+          <div class="panel-actions">
+            <button id="btn-new-file" class="mini-btn" title="New file">+ File</button>
+            <button id="btn-new-folder" class="mini-btn" title="New folder">+ Folder</button>
+            <button id="btn-refresh-tree" class="mini-btn" title="Refresh & Recompile">↻</button>
+          </div>
+          <div id="file-tree" class="file-tree"></div>
+        </section>
+
+        <!-- Images Tab -->
+        <section class="sidebar-panel" id="panel-images">
+          <div class="panel-actions">
+            <button id="btn-add-images" class="mini-btn mini-btn-accent" title="Copy SVG/PNG/JPEG into images/">+ Add Images</button>
+            <button id="btn-reveal-images" class="mini-btn" title="Open images/ folder in Explorer">Folder</button>
+          </div>
+          <div id="image-dropzone" class="image-dropzone">
+            Drop SVG / PNG / JPEG here, or paste screenshots (`Ctrl+V`) in the editor
+          </div>
+          <div id="image-grid" class="image-grid"></div>
+        </section>
+
+        <!-- Outline Tab -->
+        <section class="sidebar-panel" id="panel-outline">
+          <div id="outline-list" class="outline-list"></div>
+        </section>
+      </aside>
+
+      <div class="resizer" id="resizer-left" title="Drag to resize sidebar"></div>
+
+      <!-- Center Raw Typst Editor Pane -->
+      <section class="editor-pane" id="editor-pane">
+        <div class="editor-header">
+          <div id="editor-tabs" class="editor-tabs"></div>
+          <div class="editor-controls">
+            <button id="btn-find" class="mini-btn" title="Find & Replace (Ctrl+F)">Find</button>
+            <button id="btn-wrap" class="mini-btn" title="Toggle Word Wrap">Wrap</button>
+            <button id="btn-jump-preview" class="mini-btn mini-btn-accent" title="Show cursor location in PDF preview (Ctrl+J)">
+              Locate ↦
+            </button>
+          </div>
+        </div>
+
+        <!-- External Edit Conflict Banner (for AI edits on disk when local unsaved changes exist) -->
+        <div id="external-banner" class="external-banner hidden">
+          <span id="external-banner-msg">This file changed on disk (external edit).</span>
+          <div class="external-banner-actions">
+            <button id="btn-reload-disk" class="mini-btn mini-btn-accent">Reload from Disk</button>
+            <button id="btn-keep-local" class="mini-btn">Keep My Edits</button>
+          </div>
+        </div>
+
+        <!-- Find & Replace Bar -->
+        <div id="find-bar" class="find-bar hidden">
+          <div class="find-row">
+            <input id="find-input" type="text" placeholder="Find in file…" autocomplete="off" />
+            <span id="find-count" class="find-count">0 / 0</span>
+            <button id="btn-find-prev" class="mini-btn" title="Previous (Shift+Enter)">↑</button>
+            <button id="btn-find-next" class="mini-btn" title="Next (Enter)">↓</button>
+            <button id="btn-find-case" class="mini-btn" title="Match Case">Aa</button>
+            <button id="btn-find-close" class="mini-btn" title="Close (Esc)">✕</button>
+          </div>
+          <div class="find-row" id="replace-row">
+            <input id="replace-input" type="text" placeholder="Replace with…" autocomplete="off" />
+            <button id="btn-replace-one" class="mini-btn">Replace</button>
+            <button id="btn-replace-all" class="mini-btn">All</button>
+          </div>
+        </div>
+
+        <!-- Typst Code Editor Mount -->
+        <div id="editor-mount" class="editor-mount"></div>
+
+        <!-- Editor Footer / Cursor Info -->
+        <div class="editor-footer">
+          <div class="editor-footer-left">
+            <button id="btn-toggle-problems" class="footer-btn">
+              <span id="problems-badge" class="problems-badge ok">0 problems</span>
+            </button>
+            <span id="cursor-pos" class="footer-meta">Ln 1, Col 1</span>
+            <span id="active-file-main-tag" class="main-tag hidden">MAIN</span>
+          </div>
+          <div class="editor-footer-right">
+            <span class="footer-hint">Ctrl+Space complete · Ctrl+J locate · Ctrl+B build PDF</span>
+          </div>
+        </div>
+
+        <!-- Collapsible Diagnostics / Compiler Errors Panel -->
+        <div id="problems-drawer" class="problems-drawer hidden">
+          <div class="problems-header">
+            <span>Compiler Diagnostics</span>
+            <button id="btn-close-problems" class="mini-btn">✕</button>
+          </div>
+          <div id="problems-list" class="problems-list"></div>
+        </div>
+      </section>
+
+      <div class="resizer" id="resizer-main" title="Drag to resize editor / preview"></div>
+
+      <!-- Right Inbuilt Document / PDF Preview Pane -->
+      <section class="preview-pane" id="preview-pane">
+        <div class="preview-toolbar">
+          <div class="preview-toolbar-group">
+            <button id="btn-page-prev" class="mini-btn" title="Previous page">‹</button>
+            <span id="page-indicator" class="page-indicator">0 / 0</span>
+            <button id="btn-page-next" class="mini-btn" title="Next page">›</button>
+          </div>
+
+          <div class="preview-toolbar-group">
+            <button id="btn-zoom-out" class="mini-btn" title="Zoom out (Ctrl+-)">−</button>
+            <span id="zoom-label" class="zoom-label">Fit</span>
+            <button id="btn-zoom-in" class="mini-btn" title="Zoom in (Ctrl++)">+</button>
+            <button id="btn-zoom-fit" class="mini-btn active" title="Fit page width">Fit</button>
+          </div>
+
+          <div class="preview-toolbar-group">
+            <button id="btn-sync-toggle" class="mini-btn active" title="Automatically jump preview when clicking in source">
+              ⇄ Sync
+            </button>
+            <div class="segmented" title="Switch between instant live vector preview (with bidirectional click-to-jump) and built PDF viewer">
+              <button id="mode-vector" class="seg-btn active">Live</button>
+              <button id="mode-pdf" class="seg-btn">PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Vector Preview Container -->
+        <div id="preview-scroll" class="preview-scroll">
+          <div id="pages-container" class="pages-container"></div>
+        </div>
+
+        <!-- Native PDF Preview Mode Container -->
+        <div id="pdf-view-container" class="pdf-view-container hidden">
+          <iframe id="pdf-iframe" class="pdf-iframe" title="Built PDF Preview"></iframe>
+        </div>
+
+        <div class="preview-hint-bar">
+          <span>Click anywhere on a page to jump to its exact source line · Drag to select text</span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Versions & Environment Modal -->
+  <div id="modal-env" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2>Typst Environment &amp; Versions</h2>
+          <p class="modal-subtitle">Compiler engine, imported &amp; cached packages, folders, fonts, and Git context</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="modal-env">✕</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="modal-tab active" data-envtab="overview">Versions &amp; Folders</button>
+        <button class="modal-tab" data-envtab="packages">Packages (<span id="env-pkg-count">0</span>)</button>
+        <button class="modal-tab" data-envtab="fonts">Fonts (<span id="env-font-count">0</span>)</button>
+      </div>
+      <div class="modal-body" id="env-modal-body">
+        <div class="env-tab-panel active" id="envtab-overview"></div>
+        <div class="env-tab-panel" id="envtab-packages"></div>
+        <div class="env-tab-panel" id="envtab-fonts"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-refresh-env" class="btn btn-subtle">Refresh Environment</button>
+        <button class="btn btn-primary modal-close" data-close="modal-env">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="modal-settings" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2>Project &amp; Editor Settings</h2>
+          <p class="modal-subtitle">Stored cleanly in <code>.typlite.json</code> inside your project folder</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="modal-settings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <label class="form-field">
+            <span>Main Entry File</span>
+            <select id="set-main-file"></select>
+          </label>
+          <label class="form-field">
+            <span>Output PDF Path <small>(blank = auto from main file)</small></span>
+            <input id="set-output-pdf" type="text" placeholder="main.pdf" />
+          </label>
+          <label class="form-field">
+            <span>Images Folder</span>
+            <input id="set-images-dir" type="text" placeholder="images" />
+          </label>
+          <label class="form-field">
+            <span>Live Compile Debounce (ms)</span>
+            <input id="set-debounce" type="number" min="40" max="1500" step="20" />
+          </label>
+          <label class="form-field">
+            <span>Editor Font Size (px)</span>
+            <input id="set-font-size" type="number" min="11" max="24" step="1" />
+          </label>
+          <label class="form-field">
+            <span>Theme</span>
+            <select id="set-theme">
+              <option value="light">Light Editorial</option>
+              <option value="dark">Dark Slate</option>
+            </select>
+          </label>
+          <label class="form-field form-field-full">
+            <span>Extra Font Directories <small>(one per line, relative or absolute)</small></span>
+            <textarea id="set-custom-fonts" rows="2" placeholder="fonts&#10;C:\Users\you\my-fonts"></textarea>
+          </label>
+          <label class="form-field form-field-full">
+            <span>System <code>typst</code> CLI Path <small>(optional override; blank auto-detects PATH &amp; ~/tools)</small></span>
+            <input id="set-cli-path" type="text" placeholder="Auto-detect typst.exe" />
+          </label>
+          <label class="checkbox-field">
+            <input id="set-follow-cursor" type="checkbox" />
+            <span>Jump preview to cursor automatically on editor click</span>
+          </label>
+          <label class="checkbox-field">
+            <input id="set-word-wrap" type="checkbox" />
+            <span>Wrap long lines in editor</span>
+          </label>
+          <label class="checkbox-field">
+            <input id="set-auto-save" type="checkbox" />
+            <span>Auto-save edits to disk after pausing typing</span>
+          </label>
+          <label class="checkbox-field">
+            <input id="set-auto-build" type="checkbox" />
+            <span>Automatically build PDF on every save</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-subtle modal-close" data-close="modal-settings">Cancel</button>
+        <button id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Project Modal -->
+  <div id="modal-new-project" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2>New Typst Paper</h2>
+          <p class="modal-subtitle">Choose a template, then pick where to create the folder</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="modal-new-project">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="form-field">
+          <span>Project Folder Name</span>
+          <input id="new-proj-name" type="text" value="icml-paper-2026" />
+        </label>
+        <div class="template-cards">
+          <label class="template-card active">
+            <input type="radio" name="new-proj-tpl" value="icml" checked />
+            <strong>ICML Two-Column Paper</strong>
+            <span>2-column ML paper with abstract, equations, proposition box, `sections/method.typ`, `refs.bib`, and `images/architecture.svg`.</span>
+          </label>
+          <label class="template-card">
+            <input type="radio" name="new-proj-tpl" value="minimal" />
+            <strong>Minimal Document</strong>
+            <span>Clean single-column Typst starter with `main.typ` and `images/` folder.</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-subtle modal-close" data-close="modal-new-project">Cancel</button>
+        <button id="btn-create-project-confirm" class="btn btn-primary">Choose Folder &amp; Create…</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/editor.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

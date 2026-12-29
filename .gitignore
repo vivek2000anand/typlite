@@ -1,0 +1,17 @@
+# Rust build artifacts & release bundle
+/target/
+/dist/
+
+# Machine-local Cargo config and compiled helper binary
+/.cargo/config.toml
+/tools/mini-dlltool.exe
+
+# Generated PDFs & local editor state
+*.pdf
+.typlite.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
