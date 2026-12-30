@@ -4,6 +4,7 @@ use ecow::EcoString;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -149,6 +150,7 @@ enum CompilerCmd {
     },
     GetPageSvg {
         index: usize,
+        expected_hash: Option<String>,
         reply: oneshot::Sender<Option<(String, String)>>, // (svg, hash)
     },
     BuildPdf {
@@ -173,6 +175,7 @@ enum CompilerCmd {
         rel_path: String,
         offset_utf16: usize,
         explicit: bool,
+        content: Option<String>,
         reply: oneshot::Sender<Option<CompletionResponse>>,
     },
     GetFonts {
@@ -186,6 +189,21 @@ enum CompilerCmd {
         reply: oneshot::Sender<FontSummary>,
     },
 }
+
+#[cfg(windows)]
+fn lower_current_thread_priority() {
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_current_thread_priority() {}
 
 /// Thread-safe handle to the background Typst compiler worker (64 MiB stack).
 #[derive(Clone)]
@@ -203,9 +221,61 @@ impl TypstEngine {
             .name("typst-compiler".to_string())
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
+                lower_current_thread_priority();
                 let mut worker = CompilerWorker::new(root, main_file, custom_fonts);
-                while let Ok(cmd) = rx.recv() {
-                    worker.handle(cmd);
+                let mut pending: std::collections::VecDeque<CompilerCmd> =
+                    std::collections::VecDeque::new();
+                loop {
+                    let cmd = match pending.pop_front() {
+                        Some(c) => c,
+                        None => match rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        },
+                    };
+                    // Drain queued commands so bursts of UpdateBuffer coalesce into one compile
+                    // and aborted client requests (SVG/jump/autocomplete) are dropped immediately.
+                    while let Ok(more) = rx.try_recv() {
+                        pending.push_back(more);
+                    }
+                    pending.retain(|c| !c.is_cancelled());
+                    if cmd.is_cancelled() {
+                        continue;
+                    }
+                    if let CompilerCmd::UpdateBuffer {
+                        rel_path,
+                        content,
+                        compile,
+                        reply,
+                    } = cmd
+                    {
+                        worker.world.set_overlay(&rel_path, content);
+                        let mut want_compile = compile;
+                        let mut last_reply = reply;
+                        while let Some(CompilerCmd::UpdateBuffer { .. }) = pending.front() {
+                            if let Some(CompilerCmd::UpdateBuffer {
+                                rel_path: next_path,
+                                content: next_content,
+                                compile: next_compile,
+                                reply: next_reply,
+                            }) = pending.pop_front()
+                            {
+                                // Superseded intermediate update: drop its compile and reply None.
+                                let _ = last_reply.send(None);
+                                worker.world.set_overlay(&next_path, next_content);
+                                want_compile = want_compile || next_compile;
+                                last_reply = next_reply;
+                            }
+                        }
+                        let res = if want_compile && !last_reply.is_closed() {
+                            Some(worker.do_compile(false))
+                        } else {
+                            None
+                        };
+                        let _ = last_reply.send(res);
+                    } else {
+                        worker.handle(cmd);
+                    }
                 }
             })
             .expect("failed to spawn Typst compiler worker thread");
@@ -261,9 +331,17 @@ impl TypstEngine {
         rx.await.unwrap_or_else(|_| empty_error("Compiler thread stopped"))
     }
 
-    pub async fn get_page_svg(&self, index: usize) -> Option<(String, String)> {
+    pub async fn get_page_svg(
+        &self,
+        index: usize,
+        expected_hash: Option<String>,
+    ) -> Option<(String, String)> {
         let (reply, rx) = oneshot::channel();
-        let _ = self.tx.send(CompilerCmd::GetPageSvg { index, reply });
+        let _ = self.tx.send(CompilerCmd::GetPageSvg {
+            index,
+            expected_hash,
+            reply,
+        });
         rx.await.ok().flatten()
     }
 
@@ -313,12 +391,14 @@ impl TypstEngine {
         rel_path: String,
         offset_utf16: usize,
         explicit: bool,
+        content: Option<String>,
     ) -> Option<CompletionResponse> {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(CompilerCmd::Complete {
             rel_path,
             offset_utf16,
             explicit,
+            content,
             reply,
         });
         rx.await.ok().flatten()
@@ -349,6 +429,17 @@ impl TypstEngine {
             total_faces: 0,
             families: Vec::new(),
         })
+    }
+}
+
+impl CompilerCmd {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            CompilerCmd::GetPageSvg { reply, .. } => reply.is_closed(),
+            CompilerCmd::JumpToPreview { reply, .. } => reply.is_closed(),
+            CompilerCmd::Complete { reply, .. } => reply.is_closed(),
+            _ => false,
+        }
     }
 }
 
@@ -392,8 +483,7 @@ fn empty_error(msg: &str) -> CompileResult {
     }
 }
 
-struct RenderedPage {
-    svg: String,
+struct PageSummary {
     hash: String,
     width_pt: f64,
     height_pt: f64,
@@ -402,7 +492,8 @@ struct RenderedPage {
 struct CompilerWorker {
     world: LocalWorld,
     last_doc: Option<PagedDocument>,
-    pages: Vec<RenderedPage>,
+    pages: Vec<PageSummary>,
+    svg_cache: HashMap<String, String>,
     last_pdf_dirty: bool,
     last_pdf_bytes: Option<Vec<u8>>,
 }
@@ -414,6 +505,7 @@ impl CompilerWorker {
             world,
             last_doc: None,
             pages: Vec::new(),
+            svg_cache: HashMap::new(),
             last_pdf_dirty: true,
             last_pdf_bytes: None,
         }
@@ -430,6 +522,7 @@ impl CompilerWorker {
                 self.world.switch_project(root, main_file, &custom_font_paths);
                 self.last_doc = None;
                 self.pages.clear();
+                self.svg_cache.clear();
                 self.last_pdf_bytes = None;
                 self.last_pdf_dirty = true;
                 let res = self.do_compile(false);
@@ -464,11 +557,15 @@ impl CompilerWorker {
                 let res = self.do_compile(invalidate_disk);
                 let _ = reply.send(res);
             }
-            CompilerCmd::GetPageSvg { index, reply } => {
-                let res = self
-                    .pages
-                    .get(index)
-                    .map(|p| (p.svg.clone(), p.hash.clone()));
+            CompilerCmd::GetPageSvg {
+                index,
+                expected_hash,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let res = self.get_or_render_page_svg(index, expected_hash.as_deref());
                 let _ = reply.send(res);
             }
             CompilerCmd::BuildPdf { output_rel, reply } => {
@@ -484,6 +581,9 @@ impl CompilerWorker {
                 offset_utf16,
                 reply,
             } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let targets = self.do_jump_to_preview(&rel_path, offset_utf16);
                 let _ = reply.send(targets);
             }
@@ -500,8 +600,15 @@ impl CompilerWorker {
                 rel_path,
                 offset_utf16,
                 explicit,
+                content,
                 reply,
             } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if let Some(text) = content {
+                    self.world.set_overlay(&rel_path, text);
+                }
                 let res = self.do_complete(&rel_path, offset_utf16, explicit);
                 let _ = reply.send(res);
             }
@@ -538,17 +645,22 @@ impl CompilerWorker {
 
         let ok = match warned.output {
             Ok(doc) => {
-                let svg_opts = SvgOptions::default();
+                // Hash each page frame cheaply in-memory; defer SVG serialization until a page
+                // is actually requested by the viewport (saves rendering all off-screen pages).
                 let mut new_pages = Vec::with_capacity(doc.pages().len());
+                let mut active_hashes = HashSet::with_capacity(doc.pages().len());
                 for page in doc.pages() {
-                    let svg = typst_svg::svg(page, &svg_opts);
-                    let hash = fnv1a_hex(svg.as_bytes());
-                    new_pages.push(RenderedPage {
-                        svg,
+                    let hash = hash_page_frame(page);
+                    active_hashes.insert(hash.clone());
+                    new_pages.push(PageSummary {
                         hash,
                         width_pt: page.frame.width().to_pt(),
                         height_pt: page.frame.height().to_pt(),
                     });
+                }
+                // Evict stale SVGs if cache grows large, keeping all active document pages warm.
+                if self.svg_cache.len() > 128 {
+                    self.svg_cache.retain(|h, _| active_hashes.contains(h));
                 }
                 self.pages = new_pages;
                 self.last_doc = Some(doc);
@@ -588,6 +700,26 @@ impl CompilerWorker {
             outline,
             used_packages,
         }
+    }
+
+    fn get_or_render_page_svg(
+        &mut self,
+        index: usize,
+        expected_hash: Option<&str>,
+    ) -> Option<(String, String)> {
+        let hash = self.pages.get(index)?.hash.clone();
+        if let Some(exp) = expected_hash {
+            if !exp.is_empty() && exp != hash {
+                return None;
+            }
+        }
+        if let Some(svg) = self.svg_cache.get(&hash) {
+            return Some((svg.clone(), hash));
+        }
+        let page = self.last_doc.as_ref()?.pages().get(index)?;
+        let svg = typst_svg::svg(page, &SvgOptions::default());
+        self.svg_cache.insert(hash.clone(), svg.clone());
+        Some((svg, hash))
     }
 
     fn ensure_pdf_bytes(&mut self) -> Result<Vec<u8>, String> {
@@ -944,13 +1076,11 @@ fn project_file_id(rel_path: &str) -> Option<FileId> {
     Some(FileId::new(RootedPath::new(VirtualRoot::Project, vpath)))
 }
 
-fn fnv1a_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
+fn hash_page_frame(page: &typst_layout::Page) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    page.frame.hash(&mut hasher);
+    page.fill.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// Custom Typst `World` + `IdeWorld` backed by local filesystem + live unsaved overlays.

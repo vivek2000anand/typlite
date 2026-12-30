@@ -1,9 +1,11 @@
 /**
  * Lightweight, zero-dependency Typst code editor with:
- * - Full Typst syntax highlighting (markup, math $...$, code #..., headings, labels, refs, comments)
+ * - Mode-aware Typst syntax highlighting (markup prose vs #code vs $math$ vs raw vs comments)
+ *   so prose words like `and`, `or`, `in`, `not` never highlight outside Typst code mode
+ * - Incremental per-line lexer cache & surgical DOM patching (O(1) click/cursor move, ~1 line on typing)
  * - BibTeX / JSON / TOML fallback highlighting
  * - Exact CSS-grid layered <textarea> + highlighted lines (zero scroll or wrap drift)
- * - Inline wavy error/warning diagnostic underlines + hover popovers
+ * - Inline wavy error/warning diagnostic underlines + throttled hover popovers
  * - Search & replace match highlights
  * - Jump-to-line flash animation
  * - Autocomplete popup powered by Rust `typst_ide::autocomplete`
@@ -17,6 +19,12 @@
     "none", "auto", "true", "false"
   ]);
 
+  // Statement keywords that put the remainder of the statement (until `;` or EOL) into code mode.
+  const TYPST_STMT_KEYWORDS = new Set([
+    "let", "set", "show", "import", "include", "if", "else", "for", "while",
+    "context", "return", "break", "continue"
+  ]);
+
   const AUTO_CLOSE_PAIRS = {
     "(": ")",
     "[": "]",
@@ -25,6 +33,17 @@
     "$": "$"
   };
 
+  // Precompiled sticky regexes (zero substring allocations per token)
+  const RE_HEADING = /^\s*=+(?:\s.*)?$/;
+  const RE_FENCE_OPEN = /^\s*(`{3,})[^`]*$/;
+  const RE_HASH_IDENT = /#([A-Za-z_][A-Za-z0-9_-]*)/y;
+  const RE_IDENT = /[A-Za-z_][A-Za-z0-9_-]*/y;
+  const RE_LABEL = /<[A-Za-z0-9_.:-]+>/y;
+  const RE_REF = /@[A-Za-z0-9_.:-]+/y;
+  const RE_NUMBER = /\d+(?:\.\d+)?(?:pt|mm|cm|in|em|fr|deg|rad|%)?/y;
+  const RE_BIB_ENTRY = /^(\s*)(@[A-Za-z]+)(\s*\{)([^,]*)/;
+  const RE_BIB_KV = /^(\s*)([A-Za-z_-]+)(\s*=)(.*)$/;
+
   function escapeHtml(s) {
     return s
       .replace(/&/g, "&amp;")
@@ -32,163 +51,241 @@
       .replace(/>/g, "&gt;");
   }
 
+  function initialLexerState() {
+    return {
+      blockCommentDepth: 0,
+      rawFenceTicks: 0,
+      stack: [] // "code_brace" | "code_paren" | "markup_bracket" | "math"
+    };
+  }
+
+  function cloneLexerState(st) {
+    return {
+      blockCommentDepth: st.blockCommentDepth,
+      rawFenceTicks: st.rawFenceTicks,
+      stack: st.stack.slice()
+    };
+  }
+
+  function lexerStateKey(st) {
+    return `${st.blockCommentDepth}|${st.rawFenceTicks}|${st.stack.join(",")}`;
+  }
+
+  function currentMode(stack, stmtCodeDepth) {
+    if (stack.length === 0) {
+      return stmtCodeDepth === 0 ? "code" : "markup";
+    }
+    const top = stack[stack.length - 1];
+    if (top === "math") return "math";
+    if (top === "code_brace" || top === "code_paren") return "code";
+    // top === "markup_bracket"
+    return stmtCodeDepth === stack.length ? "code" : "markup";
+  }
+
+  function isIdentChar(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95
+    );
+  }
+
+  function isIdentStart(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+  }
+
+  function isDigit(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return c >= 48 && c <= 57;
+  }
+
   /**
-   * Tokenize a Typst source document into an array of per-line token lists:
-   * linesTokens[lineIdx] = Array<{ start, end, cls }> (offsets relative to line start, UTF-16).
+   * Tokenize a single Typst line given the incoming cross-line lexer state.
+   * Returns { tokens, endState, endStateKey }.
    */
-  function tokenizeDocument(text, ext) {
-    const rawLines = text.split("\n");
-    if (ext === "bib") {
-      return rawLines.map(tokenizeBibLine);
+  function tokenizeTypstLine(line, startState) {
+    const st = cloneLexerState(startState);
+    const toks = [];
+    const len = line.length;
+    let i = 0;
+
+    // Statement-level code mode active at a specific stack depth (resets at EOL or `;`).
+    let stmtCodeDepth = -1;
+    // True right after `#ident` / `.field` / `(...)` / `[...]` in markup mode so chained calls work.
+    let afterHashExpr = false;
+
+    const push = (s, e, cls) => {
+      if (e > s) toks.push({ start: s, end: e, cls });
+    };
+
+    // Continuation of fenced raw block ``` ... ```
+    if (st.rawFenceTicks > 0) {
+      const trimmed = line.trimStart();
+      let ticks = 0;
+      while (ticks < trimmed.length && trimmed[ticks] === "`") ticks++;
+      if (ticks >= st.rawFenceTicks && trimmed.slice(ticks).trim() === "") {
+        st.rawFenceTicks = 0;
+      }
+      push(0, len, "tok-raw");
+      return {
+      tokens: toks,
+      endState: st,
+      endStateKey: lexerStateKey(st),
+      endMode: currentMode(st.stack, stmtCodeDepth)
+    };
     }
-    if (ext !== "typ" && ext !== "") {
-      return rawLines.map(tokenizePlainLine);
+
+    // Heading or fenced raw block start at top-level markup
+    const startMode = currentMode(st.stack, stmtCodeDepth);
+    if (st.blockCommentDepth === 0 && startMode === "markup") {
+      if (RE_HEADING.test(line)) {
+        push(0, len, "tok-heading");
+        return {
+      tokens: toks,
+      endState: st,
+      endStateKey: lexerStateKey(st),
+      endMode: currentMode(st.stack, stmtCodeDepth)
+    };
+      }
+      const fm = RE_FENCE_OPEN.exec(line);
+      if (fm) {
+        st.rawFenceTicks = fm[1].length;
+        push(0, len, "tok-raw");
+        return {
+      tokens: toks,
+      endState: st,
+      endStateKey: lexerStateKey(st),
+      endMode: currentMode(st.stack, stmtCodeDepth)
+    };
+      }
     }
 
-    const result = [];
-    let blockCommentDepth = 0;
-    let inRawFence = false;
-    let rawFenceTicks = 3;
-    let inMath = false;
-
-    for (let li = 0; li < rawLines.length; li++) {
-      const line = rawLines[li];
-      const toks = [];
-      const len = line.length;
-      let i = 0;
-
-      const push = (s, e, cls) => {
-        if (e > s) toks.push({ start: s, end: e, cls });
-      };
-
-      // Handle continuation of fenced raw code block
-      if (inRawFence) {
-        const closeRe = new RegExp("^\\s*`{" + rawFenceTicks + ",}");
-        if (closeRe.test(line)) {
-          push(0, len, "tok-raw");
-          inRawFence = false;
-        } else {
-          push(0, len, "tok-raw");
+    while (i < len) {
+      // Nested /* ... */ block comments work in every mode
+      if (st.blockCommentDepth > 0) {
+        const start = i;
+        while (i < len && st.blockCommentDepth > 0) {
+          if (line[i] === "/" && line[i + 1] === "*") {
+            st.blockCommentDepth++;
+            i += 2;
+          } else if (line[i] === "*" && line[i + 1] === "/") {
+            st.blockCommentDepth--;
+            i += 2;
+          } else {
+            i++;
+          }
         }
-        result.push(toks);
+        push(start, i, "tok-comment");
         continue;
       }
 
-      // Check heading at start of line (only when not inside block comment / math)
-      if (blockCommentDepth === 0 && !inMath) {
-        const hm = line.match(/^(\s*)(=+)(\s+.*)?$/);
-        if (hm) {
-          push(0, len, "tok-heading");
-          result.push(toks);
-          continue;
-        }
-        // Check fenced code block start ```
-        const fm = line.match(/^(\s*)(`{3,})([^`]*)$/);
-        if (fm) {
-          push(0, len, "tok-raw");
-          inRawFence = true;
-          rawFenceTicks = fm[2].length;
-          result.push(toks);
-          continue;
-        }
+      const ch = line[i];
+      const next = line[i + 1] || "";
+
+      // Line comment //
+      if (ch === "/" && next === "/") {
+        push(i, len, "tok-comment");
+        break;
       }
 
-      while (i < len) {
-        // Inside nested /* ... */ block comment
-        if (blockCommentDepth > 0) {
-          const start = i;
-          while (i < len && blockCommentDepth > 0) {
-            if (line[i] === "/" && line[i + 1] === "*") {
-              blockCommentDepth++;
-              i += 2;
-            } else if (line[i] === "*" && line[i + 1] === "/") {
-              blockCommentDepth--;
-              i += 2;
-            } else {
-              i++;
-            }
+      // Block comment start /*
+      if (ch === "/" && next === "*") {
+        const start = i;
+        st.blockCommentDepth = 1;
+        i += 2;
+        while (i < len && st.blockCommentDepth > 0) {
+          if (line[i] === "/" && line[i + 1] === "*") {
+            st.blockCommentDepth++;
+            i += 2;
+          } else if (line[i] === "*" && line[i + 1] === "/") {
+            st.blockCommentDepth--;
+            i += 2;
+          } else {
+            i++;
           }
-          push(start, i, "tok-comment");
-          continue;
         }
+        push(start, i, "tok-comment");
+        continue;
+      }
 
-        const ch = line[i];
-        const next = line[i + 1] || "";
+      const mode = currentMode(st.stack, stmtCodeDepth);
 
-        // Escape sequence
-        if (ch === "\\" && i + 1 < len) {
-          push(i, i + 2, "tok-punct");
-          i += 2;
-          continue;
-        }
-
-        // Line comment //
-        if (ch === "/" && next === "/") {
-          push(i, len, "tok-comment");
-          break;
-        }
-
-        // Block comment /*
-        if (ch === "/" && next === "*") {
-          const start = i;
-          blockCommentDepth = 1;
-          i += 2;
-          while (i < len && blockCommentDepth > 0) {
-            if (line[i] === "/" && line[i + 1] === "*") {
-              blockCommentDepth++;
-              i += 2;
-            } else if (line[i] === "*" && line[i + 1] === "/") {
-              blockCommentDepth--;
-              i += 2;
-            } else {
-              i++;
-            }
-          }
-          push(start, i, "tok-comment");
-          continue;
-        }
-
-        // Math delimiter $
+      // ==================== MATH MODE ($...$) ====================
+      if (mode === "math") {
         if (ch === "$") {
           push(i, i + 1, "tok-math-delim");
-          inMath = !inMath;
+          st.stack.pop();
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          const start = i++;
+          while (i < len && line[i] !== '"') {
+            if (line[i] === "\\") i++;
+            i++;
+          }
+          if (i < len) i++;
+          push(start, i, "tok-string");
+          continue;
+        }
+        if (ch === "#") {
+          RE_HASH_IDENT.lastIndex = i;
+          const m = RE_HASH_IDENT.exec(line);
+          if (m) {
+            push(i, i + m[0].length, TYPST_KEYWORDS.has(m[1]) ? "tok-keyword" : "tok-func");
+            i += m[0].length;
+            continue;
+          }
+        }
+        const start = i;
+        while (
+          i < len &&
+          line[i] !== "$" &&
+          line[i] !== '"' &&
+          line[i] !== "#" &&
+          !(line[i] === "/" && (line[i + 1] === "/" || line[i + 1] === "*"))
+        ) {
+          if (line[i] === "\\" && i + 1 < len) {
+            i += 2;
+          } else {
+            i++;
+          }
+        }
+        if (i === start) i++;
+        push(start, i, "tok-math");
+        continue;
+      }
+
+      // ==================== CODE MODE ====================
+      if (mode === "code") {
+        // Semicolon terminates line-scoped `#stmt` code mode at its own depth
+        if (ch === ";") {
+          if (stmtCodeDepth === st.stack.length) {
+            stmtCodeDepth = -1;
+          }
           i++;
           continue;
         }
 
-        // Inside math mode $...$
-        if (inMath) {
-          if (ch === '"') {
-            const start = i++;
-            while (i < len && line[i] !== '"') {
-              if (line[i] === "\\") i++;
-              i++;
-            }
-            if (i < len) i++;
-            push(start, i, "tok-string");
-            continue;
+        // Strings "..."
+        if (ch === '"') {
+          const start = i++;
+          while (i < len && line[i] !== '"') {
+            if (line[i] === "\\") i++;
+            i++;
           }
-          if (ch === "#") {
-            const m = line.slice(i).match(/^#[A-Za-z_][A-Za-z0-9_-]*/);
-            if (m) {
-              push(i, i + m[0].length, "tok-func");
-              i += m[0].length;
-              continue;
-            }
-          }
-          const start = i;
-          while (i < len && line[i] !== "$" && line[i] !== '"' && !(line[i] === "/" && (line[i + 1] === "/" || line[i + 1] === "*"))) {
-            if (line[i] === "\\" && i + 1 < len) {
-              i += 2;
-            } else {
-              i++;
-            }
-          }
-          push(start, i, "tok-math");
+          if (i < len) i++;
+          push(start, i, "tok-string");
           continue;
         }
 
-        // Inline raw `...`
+        // Raw inline backticks inside code
         if (ch === "`") {
           const start = i;
           let ticks = 0;
@@ -208,36 +305,55 @@
           continue;
         }
 
-        // Strings "..."
-        if (ch === '"') {
-          const start = i++;
-          while (i < len && line[i] !== '"') {
-            if (line[i] === "\\") i++;
-            i++;
-          }
-          if (i < len) i++;
-          push(start, i, "tok-string");
-          continue;
-        }
-
-        // Hash code starter #keyword or #func or #ident
-        if (ch === "#") {
-          const m = line.slice(i).match(/^#([A-Za-z_][A-Za-z0-9_-]*)/);
-          if (m) {
-            const word = m[1];
-            const cls = TYPST_KEYWORDS.has(word) ? "tok-keyword" : "tok-func";
-            push(i, i + m[0].length, cls);
-            i += m[0].length;
-            continue;
-          }
-          push(i, i + 1, "tok-keyword");
+        // Math inside code
+        if (ch === "$") {
+          push(i, i + 1, "tok-math-delim");
+          st.stack.push("math");
           i++;
           continue;
         }
 
-        // Labels <fig:arch>
+        // Delimiters in code mode
+        if (ch === "{") {
+          st.stack.push("code_brace");
+          i++;
+          continue;
+        }
+        if (ch === "(") {
+          st.stack.push("code_paren");
+          i++;
+          continue;
+        }
+        if (ch === "[") {
+          st.stack.push("markup_bracket");
+          i++;
+          continue;
+        }
+        if (ch === "}") {
+          if (st.stack.length > 0 && st.stack[st.stack.length - 1] === "code_brace") {
+            st.stack.pop();
+            if (stmtCodeDepth > st.stack.length) stmtCodeDepth = -1;
+          }
+          i++;
+          continue;
+        }
+        if (ch === ")") {
+          if (st.stack.length > 0 && st.stack[st.stack.length - 1] === "code_paren") {
+            st.stack.pop();
+            if (stmtCodeDepth > st.stack.length) stmtCodeDepth = -1;
+            // Allow trailing `[...]` content argument after `#func(...)` in markup mode
+            if (currentMode(st.stack, stmtCodeDepth) === "markup") {
+              afterHashExpr = true;
+            }
+          }
+          i++;
+          continue;
+        }
+
+        // Labels <fig:arch> in code mode (e.g. `cite(<key>)`)
         if (ch === "<") {
-          const m = line.slice(i).match(/^<[A-Za-z0-9_.:-]+>/);
+          RE_LABEL.lastIndex = i;
+          const m = RE_LABEL.exec(line);
           if (m) {
             push(i, i + m[0].length, "tok-label");
             i += m[0].length;
@@ -245,19 +361,10 @@
           }
         }
 
-        // References & Citations @vaswani2017 or @fig:arch
-        if (ch === "@" && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
-          const m = line.slice(i).match(/^@[A-Za-z0-9_.:-]+/);
-          if (m) {
-            push(i, i + m[0].length, "tok-ref");
-            i += m[0].length;
-            continue;
-          }
-        }
-
         // Numbers & Typst lengths (10pt, 0.72in, 100%, 1.5em, 2fr)
-        if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z_]/.test(line[i - 1]))) {
-          const m = line.slice(i).match(/^\d+(?:\.\d+)?(?:pt|mm|cm|in|em|fr|deg|rad|%)?/);
+        if (isDigit(ch) && (i === 0 || !isIdentChar(line[i - 1]))) {
+          RE_NUMBER.lastIndex = i;
+          const m = RE_NUMBER.exec(line);
           if (m) {
             push(i, i + m[0].length, "tok-number");
             i += m[0].length;
@@ -265,51 +372,200 @@
           }
         }
 
-        // Identifiers (keywords, function calls, named parameters)
-        if (/[A-Za-z_]/.test(ch)) {
-          const m = line.slice(i).match(/^[A-Za-z_][A-Za-z0-9_-]*/);
+        // Identifiers (keywords, functions, named parameters)
+        if (isIdentStart(ch)) {
+          RE_IDENT.lastIndex = i;
+          const m = RE_IDENT.exec(line);
           if (m) {
             const word = m[0];
-            const after = line[i + word.length] || "";
-            if (TYPST_KEYWORDS.has(word) && (i === 0 || /[\s({[,;:]/.test(line[i - 1]))) {
-              push(i, i + word.length, "tok-keyword");
+            const end = i + word.length;
+            const after = line[end] || "";
+            const prev = i > 0 ? line[i - 1] : "";
+            if (after === ":" && line[end + 1] !== ":" && prev !== ".") {
+              push(i, end, "tok-param");
+            } else if (TYPST_KEYWORDS.has(word) && prev !== ".") {
+              push(i, end, "tok-keyword");
             } else if (after === "(") {
-              push(i, i + word.length, "tok-func");
-            } else if (after === ":" && line[i + word.length + 1] !== ":") {
-              push(i, i + word.length, "tok-param");
+              push(i, end, "tok-func");
             }
-            i += word.length;
-            continue;
-          }
-        }
-
-        // Strong *bold*
-        if (ch === "*" && next !== " " && next !== "") {
-          const endIdx = line.indexOf("*", i + 1);
-          if (endIdx > i + 1 && line[endIdx - 1] !== " ") {
-            push(i, endIdx + 1, "tok-strong");
-            i = endIdx + 1;
-            continue;
-          }
-        }
-
-        // Emphasis _italic_
-        if (ch === "_" && (i === 0 || /[\s(\[{]/.test(line[i - 1])) && next !== " " && next !== "") {
-          const endIdx = line.indexOf("_", i + 1);
-          if (endIdx > i + 1 && line[endIdx - 1] !== " ") {
-            push(i, endIdx + 1, "tok-emph");
-            i = endIdx + 1;
+            i = end;
             continue;
           }
         }
 
         i++;
+        continue;
       }
 
-      result.push(toks);
+      // ==================== MARKUP (PROSE) MODE ====================
+      // Chained access / arguments immediately following `#ident` (e.g. `#foo.bar(x: 1)[body]`)
+      if (afterHashExpr) {
+        if (ch === "(") {
+          afterHashExpr = false;
+          st.stack.push("code_paren");
+          i++;
+          continue;
+        }
+        if (ch === "[") {
+          afterHashExpr = false;
+          st.stack.push("markup_bracket");
+          i++;
+          continue;
+        }
+        if (ch === "." && isIdentStart(next)) {
+          RE_IDENT.lastIndex = i + 1;
+          const m = RE_IDENT.exec(line);
+          if (m) {
+            push(i + 1, i + 1 + m[0].length, "tok-func");
+            i = i + 1 + m[0].length;
+            continue;
+          }
+        }
+        afterHashExpr = false;
+      }
+
+      // Escape sequence
+      if (ch === "\\" && i + 1 < len) {
+        push(i, i + 2, "tok-punct");
+        i += 2;
+        continue;
+      }
+
+      // Nested `[` / closing `]` when inside a `[...]` markup content block
+      if (ch === "[" && st.stack.length > 0 && st.stack[st.stack.length - 1] === "markup_bracket") {
+        st.stack.push("markup_bracket");
+        i++;
+        continue;
+      }
+      if (ch === "]" && st.stack.length > 0 && st.stack[st.stack.length - 1] === "markup_bracket") {
+        st.stack.pop();
+        // If we returned to outer markup after `#func[body]`, allow chained `[body2]`
+        if (currentMode(st.stack, stmtCodeDepth) === "markup") {
+          afterHashExpr = true;
+        }
+        i++;
+        continue;
+      }
+
+      // Math delimiter $
+      if (ch === "$") {
+        push(i, i + 1, "tok-math-delim");
+        st.stack.push("math");
+        i++;
+        continue;
+      }
+
+      // Inline raw `...`
+      if (ch === "`") {
+        const start = i;
+        let ticks = 0;
+        while (i < len && line[i] === "`") {
+          ticks++;
+          i++;
+        }
+        const closer = "`".repeat(ticks);
+        const closeIdx = line.indexOf(closer, i);
+        if (closeIdx !== -1) {
+          i = closeIdx + ticks;
+          push(start, i, "tok-raw");
+        } else {
+          push(start, len, "tok-raw");
+          break;
+        }
+        continue;
+      }
+
+      // Hash code introducer: #{ ... }, #( ... ), #keyword ..., #func(...)
+      if (ch === "#") {
+        if (next === "{") {
+          push(i, i + 1, "tok-keyword");
+          st.stack.push("code_brace");
+          i += 2;
+          continue;
+        }
+        if (next === "(") {
+          push(i, i + 1, "tok-keyword");
+          st.stack.push("code_paren");
+          i += 2;
+          continue;
+        }
+        RE_HASH_IDENT.lastIndex = i;
+        const m = RE_HASH_IDENT.exec(line);
+        if (m) {
+          const word = m[1];
+          const isKw = TYPST_KEYWORDS.has(word);
+          push(i, i + m[0].length, isKw ? "tok-keyword" : "tok-func");
+          i += m[0].length;
+          if (TYPST_STMT_KEYWORDS.has(word)) {
+            stmtCodeDepth = st.stack.length;
+          } else {
+            afterHashExpr = true;
+          }
+          continue;
+        }
+        push(i, i + 1, "tok-keyword");
+        i++;
+        continue;
+      }
+
+      // Labels <fig:arch>
+      if (ch === "<") {
+        RE_LABEL.lastIndex = i;
+        const m = RE_LABEL.exec(line);
+        if (m) {
+          push(i, i + m[0].length, "tok-label");
+          i += m[0].length;
+          continue;
+        }
+      }
+
+      // References & Citations @vaswani2017 or @fig:arch
+      if (ch === "@" && (i === 0 || !isIdentChar(line[i - 1]))) {
+        RE_REF.lastIndex = i;
+        const m = RE_REF.exec(line);
+        if (m) {
+          push(i, i + m[0].length, "tok-ref");
+          i += m[0].length;
+          continue;
+        }
+      }
+
+      // Strong *bold*
+      if (ch === "*" && next !== " " && next !== "" && next !== "*") {
+        const endIdx = line.indexOf("*", i + 1);
+        if (endIdx > i + 1 && line[endIdx - 1] !== " ") {
+          push(i, endIdx + 1, "tok-strong");
+          i = endIdx + 1;
+          continue;
+        }
+      }
+
+      // Emphasis _italic_
+      if (ch === "_" && (i === 0 || /[\s(\[{]/.test(line[i - 1])) && next !== " " && next !== "" && next !== "_") {
+        const endIdx = line.indexOf("_", i + 1);
+        if (endIdx > i + 1 && line[endIdx - 1] !== " ") {
+          push(i, endIdx + 1, "tok-emph");
+          i = endIdx + 1;
+          continue;
+        }
+      }
+
+      // Skip plain prose word runs in one jump (avoids per-char loop overhead on long paragraphs)
+      if (isIdentChar(ch)) {
+        i++;
+        while (i < len && isIdentChar(line[i]) && line[i] !== "_") i++;
+        continue;
+      }
+
+      i++;
     }
 
-    return result;
+    return {
+      tokens: toks,
+      endState: st,
+      endStateKey: lexerStateKey(st),
+      endMode: currentMode(st.stack, stmtCodeDepth)
+    };
   }
 
   function tokenizeBibLine(line) {
@@ -318,7 +574,7 @@
     if (trimmed.startsWith("%")) {
       return [{ start: 0, end: line.length, cls: "tok-comment" }];
     }
-    const entryMatch = line.match(/^(\s*)(@[A-Za-z]+)(\s*\{)([^,]*)/);
+    const entryMatch = RE_BIB_ENTRY.exec(line);
     if (entryMatch) {
       const p1 = entryMatch[1].length;
       const p2 = p1 + entryMatch[2].length;
@@ -327,7 +583,7 @@
       toks.push({ start: p3, end: p3 + entryMatch[4].length, cls: "tok-label" });
       return toks;
     }
-    const kv = line.match(/^(\s*)([A-Za-z_-]+)(\s*=)(.*)$/);
+    const kv = RE_BIB_KV.exec(line);
     if (kv) {
       const kStart = kv[1].length;
       const kEnd = kStart + kv[2].length;
@@ -338,17 +594,39 @@
     return toks;
   }
 
-  function tokenizePlainLine() {
-    return [];
-  }
-
   /**
    * Merge base syntax tokens with diagnostic overlays and search matches on a single line.
+   * Fast path when there are no diagnostics or search matches on the line (99% of lines).
    */
   function renderLineHtml(lineText, lineStartGlobal, baseTokens, diagSpans, searchSpans) {
     const len = lineText.length;
     if (len === 0) {
       return "<br>";
+    }
+
+    // Fast path: syntax tokens only (already non-overlapping and sorted)
+    if (diagSpans.length === 0 && searchSpans.length === 0) {
+      if (baseTokens.length === 0) {
+        return escapeHtml(lineText);
+      }
+      let html = "";
+      let pos = 0;
+      for (let tIdx = 0; tIdx < baseTokens.length; tIdx++) {
+        const t = baseTokens[tIdx];
+        if (t.start > pos) {
+          html += escapeHtml(lineText.slice(pos, t.start));
+        }
+        const s = Math.max(pos, t.start);
+        const e = Math.min(len, t.end);
+        if (e > s) {
+          html += `<span class="${t.cls}">${escapeHtml(lineText.slice(s, e))}</span>`;
+          pos = e;
+        }
+      }
+      if (pos < len) {
+        html += escapeHtml(lineText.slice(pos));
+      }
+      return html;
     }
 
     const cuts = new Set([0, len]);
@@ -410,17 +688,33 @@
       this.opts = opts;
       this.ext = "typ";
       this.diagnostics = [];
+      this._diagSig = "";
       this.searchMatches = [];
       this.activeSearchIdx = -1;
+      this._searchSig = "";
       this.activeLine = 1;
+      this.activeCol = 1;
+      this._activeLineEl = null;
       this.flashLine = -1;
-      this.lineStarts = [0];
+      this._flashTimer = null;
+
+      // Incremental line cache:
+      // entries[i] = { text, startStateKey, endState, endStateKey, tokens, overlayKey }
+      this._lines = [];
+      this._lineStarts = [0];
+      this._overlayDirtyLines = null; // null => full check if overlay changed, or Set<number>
+
       this.acItems = [];
       this.acSelected = 0;
       this.acReplaceStart = 0;
       this.acOpen = false;
+      this._acTimer = null;
+      this._acReqId = 0;
       this.wordWrap = true;
       this._renderQueued = false;
+      this._forceFullRender = false;
+      this._hoverRaf = 0;
+      this._lastHoverEvent = null;
 
       this._buildDom();
       this._bindEvents();
@@ -464,8 +758,9 @@
 
     _bindEvents() {
       this.textarea.addEventListener("input", () => {
+        this._patchDocument();
         this._syncActiveLine();
-        this.scheduleRender();
+        this._updateActiveLineDom();
         if (this.opts.onChange) {
           this.opts.onChange(this.textarea.value);
         }
@@ -474,17 +769,18 @@
 
       this.textarea.addEventListener("keydown", (e) => this._handleKeydown(e));
 
+      // O(1) cursor placement on click — never re-tokenizes or rebuilds DOM
       this.textarea.addEventListener("click", () => {
         this.hideAutocomplete();
         this._syncActiveLine();
-        this.scheduleRender();
+        this._updateActiveLineDom();
         this._emitCursor(true);
       });
 
       this.textarea.addEventListener("keyup", (e) => {
         if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(e.key)) {
           this._syncActiveLine();
-          this.scheduleRender();
+          this._updateActiveLineDom();
           this._emitCursor(false);
         }
       });
@@ -508,9 +804,21 @@
         }
       });
 
-      // Hover tooltip for compiler errors/warnings
-      this.scrollEl.addEventListener("mousemove", (e) => this._handleHoverDiag(e));
+      // Throttled hover tooltip for compiler errors/warnings (zero work when 0 diagnostics)
+      this.scrollEl.addEventListener("mousemove", (e) => {
+        if (!this.diagnostics.length) return;
+        this._lastHoverEvent = e;
+        if (!this._hoverRaf) {
+          this._hoverRaf = requestAnimationFrame(() => {
+            this._hoverRaf = 0;
+            if (this._lastHoverEvent) {
+              this._handleHoverDiag(this._lastHoverEvent);
+            }
+          });
+        }
+      }, { passive: true });
       this.scrollEl.addEventListener("mouseleave", () => {
+        this._lastHoverEvent = null;
         this.tipEl.classList.add("hidden");
       });
     }
@@ -636,7 +944,7 @@
         this.textarea.setSelectionRange(caretStart, caretEnd ?? caretStart);
       }
       this._syncActiveLine();
-      this.scheduleRender();
+      this._updateActiveLineDom();
     }
 
     _handleTab(dedent) {
@@ -686,16 +994,55 @@
       this._execInsert(joined, lineStart, blockEnd, lineStart, lineStart + joined.length);
     }
 
+    _isDotAutocompleteContext() {
+      const lineIdx = this.activeLine - 1;
+      const entry = this._lines[lineIdx];
+      if (!entry) return false;
+      const lineBefore = entry.text.slice(0, Math.max(0, this.activeCol - 1));
+      const startState = lineIdx > 0 && this._lines[lineIdx - 1]
+        ? this._lines[lineIdx - 1].endState
+        : initialLexerState();
+      const partial = tokenizeTypstLine(lineBefore, startState);
+      if (partial.endState.blockCommentDepth > 0 || partial.endState.rawFenceTicks > 0) {
+        return false;
+      }
+      const lastTok = partial.tokens[partial.tokens.length - 1];
+      if (lastTok && lastTok.end >= lineBefore.length && (lastTok.cls === "tok-comment" || lastTok.cls === "tok-raw" || lastTok.cls === "tok-string")) {
+        return false;
+      }
+      if (partial.endMode === "code" || partial.endMode === "math") {
+        return true;
+      }
+      // Chained access right after `#ident` (e.g. `#text.`, `#math.`)
+      return /#[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*\.$/.test(lineBefore);
+    }
+
     _maybeAutoComplete() {
       if (this.ext !== "typ" || !this.opts.onAutocomplete) return;
+      clearTimeout(this._acTimer);
+      this._acTimer = null;
       const pos = this.textarea.selectionStart;
       const val = this.textarea.value;
       const ch = val[pos - 1] || "";
-      if (ch === "#" || ch === "@" || ch === "<" || ch === ".") {
-        this.triggerAutocomplete(false);
+
+      const shouldTrigger =
+        ch === "#" ||
+        ch === "@" ||
+        ch === "<" ||
+        (ch === "." && this._isDotAutocompleteContext());
+
+      if (shouldTrigger) {
+        // Debounce implicit autocomplete so fast typing never floods /api/complete
+        this._acTimer = setTimeout(() => {
+          this._acTimer = null;
+          this.triggerAutocomplete(false);
+        }, 140);
       } else if (this.acOpen) {
         if (/[A-Za-z0-9_:-]/.test(ch)) {
-          this.triggerAutocomplete(false);
+          this._acTimer = setTimeout(() => {
+            this._acTimer = null;
+            this.triggerAutocomplete(false);
+          }, 90);
         } else {
           this.hideAutocomplete();
         }
@@ -704,8 +1051,15 @@
 
     async triggerAutocomplete(explicit) {
       if (!this.opts.onAutocomplete) return;
+      clearTimeout(this._acTimer);
+      this._acTimer = null;
       const pos = this.textarea.selectionStart;
-      const res = await this.opts.onAutocomplete(pos, explicit);
+      const reqId = ++this._acReqId;
+      const res = await this.opts.onAutocomplete(pos, explicit, this.textarea.value);
+      // Drop stale response if user kept typing or moved caret while request was in flight
+      if (reqId !== this._acReqId || this.textarea.selectionStart !== pos) {
+        return;
+      }
       if (!res || !res.items || res.items.length === 0) {
         this.hideAutocomplete();
         return;
@@ -768,36 +1122,51 @@
     }
 
     hideAutocomplete() {
+      clearTimeout(this._acTimer);
+      this._acTimer = null;
+      this._acReqId++;
       this.acOpen = false;
       this.acEl.classList.add("hidden");
     }
 
     _measureCaretCoords(offset) {
       const style = window.getComputedStyle(this.textarea);
+      const lineIdx = Math.max(0, this.activeLine - 1);
+      const lineEl = this.highlightEl.children[lineIdx] || null;
+      const lineStart = this._lineStarts[lineIdx] || 0;
+      const linePrefix = this.textarea.value.slice(lineStart, Math.max(lineStart, offset));
+
+      const padLeft = parseFloat(style.paddingLeft) || 62;
+      const padRight = parseFloat(style.paddingRight) || 18;
+      const padTop = parseFloat(style.paddingTop) || 12;
+      const contentWidth = lineEl
+        ? lineEl.clientWidth
+        : Math.max(100, this.textarea.clientWidth - padLeft - padRight);
+
+      // Measure only the current line (O(line length)) instead of laying out the full document prefix
       const mirror = document.createElement("div");
       mirror.style.position = "absolute";
       mirror.style.visibility = "hidden";
       mirror.style.pointerEvents = "none";
       mirror.style.top = "0";
       mirror.style.left = "0";
-      mirror.style.width = `${this.textarea.clientWidth}px`;
+      mirror.style.width = `${contentWidth}px`;
       mirror.style.fontFamily = style.fontFamily;
       mirror.style.fontSize = style.fontSize;
       mirror.style.lineHeight = style.lineHeight;
-      mirror.style.padding = style.padding;
       mirror.style.whiteSpace = style.whiteSpace;
       mirror.style.overflowWrap = style.overflowWrap;
+      mirror.style.wordBreak = style.wordBreak;
       mirror.style.tabSize = style.tabSize;
 
-      const textBefore = this.textarea.value.slice(0, offset);
-      mirror.textContent = textBefore;
+      mirror.textContent = linePrefix;
       const marker = document.createElement("span");
       marker.textContent = "\u200B";
       mirror.appendChild(marker);
       this.stageEl.appendChild(mirror);
 
-      const left = marker.offsetLeft;
-      const top = marker.offsetTop;
+      const left = padLeft + marker.offsetLeft;
+      const top = (lineEl ? lineEl.offsetTop : padTop) + marker.offsetTop;
       const lineHeight = parseFloat(style.lineHeight) || 22;
       this.stageEl.removeChild(mirror);
       return { left, top, lineHeight };
@@ -809,14 +1178,29 @@
         return;
       }
       const lines = this.highlightEl.children;
+      if (!lines.length) return;
+      const stageRect = this.stageEl.getBoundingClientRect();
+      const relY = e.clientY - stageRect.top;
+
+      // Binary search line elements by offsetTop (O(log N) instead of O(N) getBoundingClientRect)
+      let lo = 0;
+      let hi = lines.length - 1;
       let hoveredLine = -1;
-      for (let i = 0; i < lines.length; i++) {
-        const rect = lines[i].getBoundingClientRect();
-        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
-          hoveredLine = i + 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const el = lines[mid];
+        const top = el.offsetTop;
+        const bottom = top + el.offsetHeight;
+        if (relY < top) {
+          hi = mid - 1;
+        } else if (relY > bottom) {
+          lo = mid + 1;
+        } else {
+          hoveredLine = mid + 1;
           break;
         }
       }
+
       if (hoveredLine === -1) {
         this.tipEl.classList.add("hidden");
         return;
@@ -841,19 +1225,32 @@
       this.tipEl.style.top = `${top}px`;
     }
 
+    // O(log N) lookup via cached lineStarts table
     _syncActiveLine() {
       const pos = this.textarea.selectionStart;
-      const val = this.textarea.value;
-      let line = 1;
-      let lastNl = -1;
-      for (let i = 0; i < pos && i < val.length; i++) {
-        if (val.charCodeAt(i) === 10) {
-          line++;
-          lastNl = i;
-        }
+      const starts = this._lineStarts;
+      let lo = 0;
+      let hi = starts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (starts[mid] <= pos) lo = mid;
+        else hi = mid - 1;
       }
-      this.activeLine = line;
-      this.activeCol = pos - lastNl;
+      this.activeLine = lo + 1;
+      this.activeCol = pos - starts[lo] + 1;
+    }
+
+    // O(1) active-line highlight toggle (paint-only, zero reflow)
+    _updateActiveLineDom() {
+      const nextEl = this.highlightEl.children[this.activeLine - 1] || null;
+      if (this._activeLineEl === nextEl) return;
+      if (this._activeLineEl) {
+        this._activeLineEl.classList.remove("active-line");
+      }
+      if (nextEl) {
+        nextEl.classList.add("active-line");
+      }
+      this._activeLineEl = nextEl;
     }
 
     _emitCursor(fromClick) {
@@ -880,6 +1277,9 @@
       const prevScroll = this.scrollEl.scrollTop;
       this.ext = ext;
       this.textarea.value = text;
+      this._lines = [];
+      this._activeLineEl = null;
+      this.renderFull();
       if (preserveCursor) {
         const clamped = Math.min(prevStart, text.length);
         this.textarea.setSelectionRange(clamped, clamped);
@@ -889,7 +1289,7 @@
         this.scrollEl.scrollTop = 0;
       }
       this._syncActiveLine();
-      this.renderNow();
+      this._updateActiveLineDom();
       this._emitCursor(false);
     }
 
@@ -900,14 +1300,27 @@
     }
 
     setDiagnostics(items) {
-      this.diagnostics = items || [];
-      this.scheduleRender();
+      const next = items || [];
+      const sig = next
+        .map((d) => `${d.severity}:${d.line}:${d.start_utf16}:${d.end_utf16}:${d.message}`)
+        .join("|");
+      if (sig === this._diagSig) return;
+      this._diagSig = sig;
+      this.diagnostics = next;
+      if (!next.length) {
+        this.tipEl.classList.add("hidden");
+      }
+      this._patchOverlaysOnly();
     }
 
     setSearchMatches(matches, activeIdx) {
-      this.searchMatches = matches || [];
+      const next = matches || [];
+      const sig = `${activeIdx}|${next.length}|${next.length ? next[0].start : ""}|${next.length ? next[next.length - 1].end : ""}`;
+      if (sig === this._searchSig && next.length === this.searchMatches.length) return;
+      this._searchSig = sig;
+      this.searchMatches = next;
       this.activeSearchIdx = activeIdx;
-      this.scheduleRender();
+      this._patchOverlaysOnly();
     }
 
     setWordWrap(enabled) {
@@ -921,28 +1334,42 @@
       this.textarea.focus();
       this.textarea.setSelectionRange(clamped, clamped);
       this._syncActiveLine();
+      this._updateActiveLineDom();
       if (flash) {
-        this.flashLine = this.activeLine;
+        this._triggerFlash(this.activeLine);
       }
-      this.renderNow();
       this.scrollLineIntoCenter(this.activeLine);
       this._emitCursor(false);
-      if (flash) {
-        setTimeout(() => {
-          this.flashLine = -1;
-        }, 1600);
+    }
+
+    _triggerFlash(lineNum) {
+      if (this._flashTimer) {
+        clearTimeout(this._flashTimer);
+        this._flashTimer = null;
       }
+      if (this.flashLine > 0) {
+        const prev = this.highlightEl.children[this.flashLine - 1];
+        if (prev) prev.classList.remove("jump-flash");
+      }
+      this.flashLine = lineNum;
+      const el = this.highlightEl.children[lineNum - 1];
+      if (el) {
+        el.classList.remove("jump-flash");
+        void el.offsetWidth;
+        el.classList.add("jump-flash");
+      }
+      this._flashTimer = setTimeout(() => {
+        if (el) el.classList.remove("jump-flash");
+        this.flashLine = -1;
+        this._flashTimer = null;
+      }, 1600);
     }
 
     jumpToLineCol(line, col = 1, flash = true) {
-      const lines = this.textarea.value.split("\n");
-      let off = 0;
-      const targetLine = Math.max(1, Math.min(line, lines.length));
-      for (let i = 0; i < targetLine - 1; i++) {
-        off += lines[i].length + 1;
-      }
-      const lineLen = (lines[targetLine - 1] || "").length;
-      off += Math.max(0, Math.min(col - 1, lineLen));
+      const targetIdx = Math.max(0, Math.min(line - 1, this._lines.length - 1));
+      const base = this._lineStarts[targetIdx] || 0;
+      const lineLen = (this._lines[targetIdx]?.text || "").length;
+      const off = base + Math.max(0, Math.min(col - 1, lineLen));
       this.jumpToOffset(off, flash);
     }
 
@@ -954,21 +1381,7 @@
       this.scrollEl.scrollTo({ top: target, behavior: "smooth" });
     }
 
-    scheduleRender() {
-      if (this._renderQueued) return;
-      this._renderQueued = true;
-      requestAnimationFrame(() => {
-        this._renderQueued = false;
-        this.renderNow();
-      });
-    }
-
-    renderNow() {
-      const text = this.textarea.value;
-      const lines = text.split("\n");
-      const tokenLines = tokenizeDocument(text, this.ext);
-
-      // Map diagnostics per line and prepare global UTF-16 spans
+    _buildOverlayIndex() {
       const diagByLine = new Map();
       const diagSpans = [];
       for (const d of this.diagnostics) {
@@ -980,36 +1393,263 @@
           diagByLine.set(d.line, d.severity);
         }
       }
-
       const searchSpans = this.searchMatches.map((m, idx) => ({
         start: m.start,
         end: m.end,
         active: idx === this.activeSearchIdx
       }));
+      return { diagByLine, diagSpans, searchSpans };
+    }
 
+    _tokenizeOneLine(lineText, startState) {
+      if (this.ext === "bib") {
+        const st = initialLexerState();
+        return { tokens: tokenizeBibLine(lineText), endState: st, endStateKey: "0|0|" };
+      }
+      if (this.ext !== "typ" && this.ext !== "") {
+        const st = initialLexerState();
+        return { tokens: [], endState: st, endStateKey: "0|0|" };
+      }
+      return tokenizeTypstLine(lineText, startState);
+    }
+
+    _overlayForLine(lineNum, offset, lineEnd, overlayIdx) {
+      const lineDiags = overlayIdx.diagSpans.length
+        ? overlayIdx.diagSpans.filter((d) => d.start < lineEnd + 1 && d.end > offset)
+        : [];
+      const lineSearch = overlayIdx.searchSpans.length
+        ? overlayIdx.searchSpans.filter((m) => m.start < lineEnd && m.end > offset)
+        : [];
+      const sev = overlayIdx.diagByLine.get(lineNum) || "";
+      let key = sev;
+      if (lineDiags.length) {
+        key += "|D:" + lineDiags.map((d) => `${d.start - offset}:${d.end - offset}:${d.severity}`).join(",");
+      }
+      if (lineSearch.length) {
+        key += "|S:" + lineSearch.map((m) => `${m.start - offset}:${m.end - offset}:${m.active ? 1 : 0}`).join(",");
+      }
+      return { lineDiags, lineSearch, sev, key };
+    }
+
+    _applyLineClass(el, lineNum, sev) {
+      el.classList.toggle("active-line", lineNum === this.activeLine);
+      el.classList.toggle("jump-flash", lineNum === this.flashLine);
+      el.classList.toggle("has-err", sev === "error");
+      el.classList.toggle("has-warn", sev === "warning");
+    }
+
+    /** Full initial build when switching files or reloading from disk. */
+    renderFull() {
+      const text = this.textarea.value;
+      const rawLines = text.split("\n");
+      const overlayIdx = this._buildOverlayIndex();
+
+      const newEntries = new Array(rawLines.length);
+      const newStarts = new Array(rawLines.length);
+      const out = new Array(rawLines.length);
+
+      let state = initialLexerState();
+      let stateKey = lexerStateKey(state);
       let offset = 0;
-      const out = [];
-      for (let i = 0; i < lines.length; i++) {
-        const lineText = lines[i];
+
+      for (let i = 0; i < rawLines.length; i++) {
+        const lineText = rawLines[i];
         const lineNum = i + 1;
         const lineEnd = offset + lineText.length;
+        newStarts[i] = offset;
 
-        const lineDiags = diagSpans.filter((d) => d.start < lineEnd + 1 && d.end > offset);
-        const lineSearch = searchSpans.filter((m) => m.start < lineEnd && m.end > offset);
+        const tokRes = this._tokenizeOneLine(lineText, state);
+        const ov = this._overlayForLine(lineNum, offset, lineEnd, overlayIdx);
+
+        newEntries[i] = {
+          text: lineText,
+          startStateKey: stateKey,
+          endState: tokRes.endState,
+          endStateKey: tokRes.endStateKey,
+          tokens: tokRes.tokens,
+          overlayKey: ov.key
+        };
 
         const cls = ["hl-line"];
         if (lineNum === this.activeLine) cls.push("active-line");
         if (lineNum === this.flashLine) cls.push("jump-flash");
-        const sev = diagByLine.get(lineNum);
-        if (sev === "error") cls.push("has-err");
-        else if (sev === "warning") cls.push("has-warn");
+        if (ov.sev === "error") cls.push("has-err");
+        else if (ov.sev === "warning") cls.push("has-warn");
 
-        const inner = renderLineHtml(lineText, offset, tokenLines[i] || [], lineDiags, lineSearch);
-        out.push(`<div class="${cls.join(" ")}" data-ln="${lineNum}">${inner}</div>`);
+        const inner = renderLineHtml(lineText, offset, tokRes.tokens, ov.lineDiags, ov.lineSearch);
+        out[i] = `<div class="${cls.join(" ")}" data-ln="${lineNum}">${inner}</div>`;
+
+        state = tokRes.endState;
+        stateKey = tokRes.endStateKey;
         offset = lineEnd + 1;
       }
 
+      this._lines = newEntries;
+      this._lineStarts = newStarts;
       this.highlightEl.innerHTML = out.join("");
+      this._activeLineEl = this.highlightEl.children[this.activeLine - 1] || null;
+    }
+
+    /**
+     * Incremental patch on user input:
+     * - Diffs old vs new line arrays (prefix + suffix match)
+     * - Inserts/removes only the delta <div> elements if line count changed
+     * - Re-tokenizes starting at the first changed line and stops as soon as cross-line lexer state converges
+     */
+    _patchDocument() {
+      const text = this.textarea.value;
+      const newLines = text.split("\n");
+      const oldEntries = this._lines;
+      const oldCount = oldEntries.length;
+      const newCount = newLines.length;
+
+      if (oldCount === 0 || this.highlightEl.children.length !== oldCount) {
+        this.renderFull();
+        return;
+      }
+
+      // Find first differing line
+      let prefix = 0;
+      const minLen = Math.min(oldCount, newCount);
+      while (prefix < minLen && oldEntries[prefix].text === newLines[prefix]) {
+        prefix++;
+      }
+
+      // Find unchanged suffix
+      let oldSuffixEnd = oldCount - 1;
+      let newSuffixEnd = newCount - 1;
+      while (
+        oldSuffixEnd >= prefix &&
+        newSuffixEnd >= prefix &&
+        oldEntries[oldSuffixEnd].text === newLines[newSuffixEnd]
+      ) {
+        oldSuffixEnd--;
+        newSuffixEnd--;
+      }
+
+      // Rebuild lineStarts from `prefix` onward (fast numeric loop)
+      const starts = this._lineStarts;
+      starts.length = newCount;
+      let offset = prefix === 0 ? 0 : starts[prefix - 1] + newLines[prefix - 1].length + 1;
+      for (let i = prefix; i < newCount; i++) {
+        starts[i] = offset;
+        offset += newLines[i].length + 1;
+      }
+
+      // Adjust DOM node count and cached entries if lines were added/removed
+      const oldMidCount = oldSuffixEnd - prefix + 1;
+      const newMidCount = newSuffixEnd - prefix + 1;
+      const delta = newMidCount - oldMidCount;
+
+      if (delta > 0) {
+        const frag = document.createDocumentFragment();
+        const insertedEntries = new Array(delta);
+        for (let k = 0; k < delta; k++) {
+          const div = document.createElement("div");
+          div.className = "hl-line";
+          frag.appendChild(div);
+          insertedEntries[k] = null;
+        }
+        const refNode = this.highlightEl.children[prefix + oldMidCount] || null;
+        this.highlightEl.insertBefore(frag, refNode);
+        oldEntries.splice(prefix + oldMidCount, 0, ...insertedEntries);
+      } else if (delta < 0) {
+        const removeCount = -delta;
+        const removeStart = prefix + newMidCount;
+        for (let k = 0; k < removeCount; k++) {
+          const node = this.highlightEl.children[removeStart];
+          if (node) {
+            if (node === this._activeLineEl) this._activeLineEl = null;
+            this.highlightEl.removeChild(node);
+          }
+        }
+        oldEntries.splice(removeStart, removeCount);
+      }
+
+      // If line count shifted, update `data-ln` labels on shifted trailing lines
+      if (delta !== 0) {
+        const children = this.highlightEl.children;
+        for (let i = prefix; i < newCount; i++) {
+          const ln = String(i + 1);
+          if (children[i].getAttribute("data-ln") !== ln) {
+            children[i].setAttribute("data-ln", ln);
+          }
+        }
+      }
+
+      // Re-tokenize starting at `prefix` and stop as soon as past `newSuffixEnd` AND lexer state matches
+      const overlayIdx = this._buildOverlayIndex();
+      let state = prefix === 0 ? initialLexerState() : oldEntries[prefix - 1].endState;
+      let stateKey = prefix === 0 ? lexerStateKey(state) : oldEntries[prefix - 1].endStateKey;
+      const children = this.highlightEl.children;
+
+      for (let i = prefix; i < newCount; i++) {
+        const lineText = newLines[i];
+        const lineNum = i + 1;
+        const lineStart = starts[i];
+        const lineEnd = lineStart + lineText.length;
+        const prevEntry = oldEntries[i];
+        const ov = this._overlayForLine(lineNum, lineStart, lineEnd, overlayIdx);
+
+        // Early exit: beyond modified range, incoming state matches, and overlay unchanged
+        if (
+          i > newSuffixEnd &&
+          prevEntry &&
+          prevEntry.text === lineText &&
+          prevEntry.startStateKey === stateKey &&
+          prevEntry.overlayKey === ov.key
+        ) {
+          break;
+        }
+
+        const tokRes = this._tokenizeOneLine(lineText, state);
+        oldEntries[i] = {
+          text: lineText,
+          startStateKey: stateKey,
+          endState: tokRes.endState,
+          endStateKey: tokRes.endStateKey,
+          tokens: tokRes.tokens,
+          overlayKey: ov.key
+        };
+
+        const el = children[i];
+        if (el.getAttribute("data-ln") !== String(lineNum)) {
+          el.setAttribute("data-ln", String(lineNum));
+        }
+        this._applyLineClass(el, lineNum, ov.sev);
+        el.innerHTML = renderLineHtml(lineText, lineStart, tokRes.tokens, ov.lineDiags, ov.lineSearch);
+
+        state = tokRes.endState;
+        stateKey = tokRes.endStateKey;
+      }
+
+      this._activeLineEl = children[this.activeLine - 1] || null;
+    }
+
+    /**
+     * Re-render ONLY lines whose diagnostics or search highlights changed (zero re-tokenization!).
+     */
+    _patchOverlaysOnly() {
+      const entries = this._lines;
+      const children = this.highlightEl.children;
+      if (entries.length !== children.length) {
+        this.renderFull();
+        return;
+      }
+      const overlayIdx = this._buildOverlayIndex();
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const lineNum = i + 1;
+        const lineStart = this._lineStarts[i];
+        const lineEnd = lineStart + entry.text.length;
+        const ov = this._overlayForLine(lineNum, lineStart, lineEnd, overlayIdx);
+        if (entry.overlayKey === ov.key) continue;
+
+        entry.overlayKey = ov.key;
+        const el = children[i];
+        this._applyLineClass(el, lineNum, ov.sev);
+        el.innerHTML = renderLineHtml(entry.text, lineStart, entry.tokens, ov.lineDiags, ov.lineSearch);
+      }
     }
   }
 

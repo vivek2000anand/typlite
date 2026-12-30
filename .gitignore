@@ -9,6 +9,7 @@
 # Generated PDFs & local editor state
 *.pdf
 .typlite.json
+/notes/build/
 
 # OS / editor noise
 .DS_Store

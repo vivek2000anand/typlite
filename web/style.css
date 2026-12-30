@@ -312,6 +312,8 @@ html, body {
 .status-err .status-dot { background: var(--danger); }
 .status-warn { color: var(--warn); background: var(--warn-soft); }
 .status-warn .status-dot { background: var(--warn); }
+.status-pending { color: var(--text-muted); background: var(--surface-2); }
+.status-pending .status-dot { background: var(--accent); opacity: 0.65; }
 .status-busy { color: var(--accent); background: var(--accent-soft); }
 .status-busy .status-dot { background: var(--accent); animation: pulseDot 0.9s infinite; }
 
@@ -467,9 +469,30 @@ html, body {
 
 .panel-actions {
   display: flex;
-  gap: 5px;
-  padding: 7px 8px;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 6px;
   border-bottom: 1px solid var(--border);
+}
+
+.panel-actions .mini-btn {
+  padding: 0 7px;
+}
+
+.panel-actions .mini-btn-icon {
+  width: 24px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.panel-actions .panel-actions-right {
+  margin-left: auto;
+}
+
+.mini-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  pointer-events: none;
 }
 
 .mini-btn {
@@ -543,6 +566,10 @@ html, body {
   font-weight: 600;
 }
 
+.tree-row-dir {
+  font-weight: 500;
+}
+
 .tree-row-name {
   flex: 1;
   overflow: hidden;
@@ -556,6 +583,22 @@ html, body {
   width: 15px;
   text-align: center;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tree-chevron {
+  transition: transform 0.12s ease;
+  transform: rotate(90deg);
+}
+
+.tree-row-dir.collapsed .tree-chevron {
+  transform: rotate(0deg);
+}
+
+.tree-children.hidden {
+  display: none;
 }
 
 .tree-main-badge {
@@ -759,6 +802,7 @@ html, body {
   border-right: 1px solid var(--border);
   position: relative;
   overflow: hidden;
+  contain: layout style paint;
 }
 
 .editor-header {
@@ -905,6 +949,7 @@ html, body {
   height: 100%;
   overflow: auto;
   position: relative;
+  will-change: scroll-position;
 }
 
 /* Left gutter background strip painted seamlessly */
@@ -974,6 +1019,7 @@ html, body {
 .hl-line {
   position: relative;
   min-height: calc(var(--editor-font-size) * var(--editor-line-height));
+  contain: style;
 }
 
 .hl-line::before {
@@ -991,14 +1037,10 @@ html, body {
 
 .hl-line.active-line {
   background: var(--editor-active-line);
-  margin-left: -11px;
-  padding-left: 11px;
-  margin-right: -18px;
-  padding-right: 18px;
+  box-shadow: -11px 0 0 0 var(--editor-active-line), 18px 0 0 0 var(--editor-active-line);
 }
 
 .hl-line.active-line::before {
-  left: -47px;
   color: var(--text);
   font-weight: 600;
 }
@@ -1299,6 +1341,7 @@ html, body {
   flex-direction: column;
   background: var(--desk);
   overflow: hidden;
+  contain: layout style paint;
 }
 
 .preview-toolbar {
@@ -1360,6 +1403,7 @@ html, body {
   overflow: auto;
   padding: 22px 24px 48px;
   position: relative;
+  will-change: scroll-position;
 }
 
 .pages-container {
@@ -1377,6 +1421,7 @@ html, body {
   overflow: hidden;
   cursor: crosshair;
   transition: box-shadow 0.15s;
+  contain: layout style paint;
 }
 
 .page-card:hover {
@@ -1389,11 +1434,13 @@ html, body {
   display: block;
 }
 
-.page-svg-host svg {
+.page-svg-host svg,
+.page-svg-host img.page-svg-img {
   display: block;
   width: 100%;
   height: 100%;
-  user-select: text;
+  user-select: none;
+  pointer-events: none;
 }
 
 .page-number-chip {

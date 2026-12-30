@@ -13,22 +13,24 @@
 ## Features
 
 - **In-Process Typst 0.15.1 Compiler (`typst`, `typst-ide`, `typst-kit`, `typst-svg`, `typst-pdf`)**
-  - Compiles live in memory as you type (like `typst watch`, without thrashing disk).
+  - Compiles live in memory after a configurable typing-idle pause (`500 ms` default) without thrashing disk or stalling keystrokes.
+  - Background-priority compiler thread with capped Rayon/Tokio pools, queued edit coalescing, and lazy Frame-hashed SVG caching so multi-page papers recompile in ~20–30 ms.
   - Automatically reuses your standard local Typst package cache (`%LOCALAPPDATA%\typst\packages` and `%APPDATA%\typst\packages`) and downloads `@preview/...` packages from Typst Universe on demand.
   - One-click **Build PDF (`Ctrl+B`)**, plus an optional fallback action to build using an installed system `typst` CLI.
 - **Bidirectional Source ↔ Preview Jump**
-  - **Preview → Source:** click anywhere on a rendered page to jump directly to the exact file, line, and column (auto-opens `#include`d files like `sections/method.typ`). Click-and-drag still selects text normally.
+  - **Preview → Source:** click anywhere on a rendered page to jump directly to the exact file, line, and column (auto-opens `#include`d files like `sections/method.typ`).
   - **Source → Preview:** clicking in the editor (with `⇄ Sync` enabled, or `Ctrl+J` anytime) scrolls the preview and pulses a target beacon at the exact `(page, x, y)` location.
-  - Switch between **Live** vector preview (per-page hash diffing for zero flicker) and **PDF** mode (inspect the actual compiled PDF bytes right in the same pane).
-- **Syntax Highlighting, Compiler Diagnostics & Autocomplete**
-  - Typst markup, headings, `$math$`, `#code`, units (`9.5pt`, `0.72in`), `<labels>`, `@citations`, comments, raw blocks, plus `.bib` highlighting.
+  - Switch between **Live** vector preview (lazy viewport-driven async-decoded `<img>` pages for crisp zero-freeze zooming and updates) and **PDF** mode (inspect the actual compiled PDF bytes and select text right in the same pane).
+- **Mode-Aware Syntax Highlighting, Compiler Diagnostics & Autocomplete**
+  - Mode-aware incremental Typst lexer separating `markup` prose from `#code`, `$math$`, raw blocks, and nested comments — English prose words, quotes, and numbers stay clean while Typst syntax highlights with surgical per-line DOM patching.
   - Inline wavy red/amber squiggles with hover popovers + clickable **Problems** drawer showing Typst error hints and traces.
-  - `Ctrl+Space` autocomplete powered directly by `typst_ide::autocomplete`.
+  - Mode-aware debounced autocomplete (`Ctrl+Space` or `#`/`@`/`<` triggers) powered directly by `typst_ide::autocomplete`.
+- **Organized Project Sidebar (Collapsible Folders, Images & Live Outline)**
+  - **Files:** Collapsible nested folders (click any folder to collapse/expand, plus a **Collapse All / Expand All** toolbar toggle), create/rename/delete, and one-click `MAIN` entry-file switching.
+  - **Images:** Supports `.svg`, `.png`, `.jpg`/`.jpeg`, `.webp`, and `.gif` with thumbnail gallery, native file picker, drag-and-drop upload, `Ctrl+V` clipboard screenshot paste directly into `images/paste-*.png`, and one-click `Insert #figure`.
+  - **Outline:** Live heading tree with click-to-jump across multi-file projects.
 - **AI-Friendly External Edit Reload**
   - Watches your project folder with `notify`. When an external AI tool edits `.typ`/`.bib` files or a script regenerates figures in `images/`, clean buffers auto-reload silently and recompile immediately; dirty buffers with unsaved edits show a non-destructive `[Reload from Disk]` / `[Keep My Edits]` banner.
-- **First-Class `images/` Workflow**
-  - Supports `.svg`, `.png`, `.jpg`/`.jpeg`, `.webp`, and `.gif`.
-  - Sidebar thumbnail gallery, native file picker, drag-and-drop upload, `Ctrl+V` clipboard screenshot paste directly into `images/paste-*.png`, and one-click `Insert #figure`.
 - **Built-in ICML Two-Column Paper Template**
   - Create a ready-to-compile two-column ML conference paper (`main.typ`, `sections/method.typ`, `refs.bib`, `images/architecture.svg`) or a minimal single-column starter in two clicks.
 - **Clear Versions, Packages, Folders, Fonts & Git Inspector**
@@ -91,10 +93,11 @@ Each project folder stores a small, human-readable `.typlite.json` (editable fro
 
 ```json
 {
+  "settings_version": 1,
   "main_file": "main.typ",
   "output_pdf": "",
   "images_dir": "images",
-  "live_debounce_ms": 120,
+  "live_debounce_ms": 500,
   "auto_save": false,
   "auto_build_on_save": false,
   "follow_cursor": true,
@@ -115,25 +118,28 @@ Typlite is intentionally flat, small, and Node-free so it is easy to hack on and
 ```text
 typlite/
 ├── Cargo.toml                 # Dependencies & fast release profile
+├── CHANGELOG.md               # Versioned release notes
+├── AGENTS.md                  # Build workflow & responsiveness invariants for coding agents
 ├── build.rs                   # Pure-Rust Windows .ico -> COFF .rsrc embedder + WebView2Loader copy
 ├── build-release.ps1          # One-command Windows release packager -> ./dist/
 ├── assets/                    # App icon (SVG, PNG, multi-resolution ICO)
 ├── crates/stacker-shim/       # Pure-Rust shim avoiding C/ASM build deps on stock windows-gnu
 ├── tools/mini-dlltool.rs      # Pure-Rust COFF import-lib helper for raw-dylib on stock windows-gnu
+├── notes/                     # Self-contained Typst engineering notebook (openable in Typlite)
 ├── src/
-│   ├── main.rs                # CLI args, loopback server startup, native tao+wry window
-│   ├── compiler.rs            # Dedicated 64 MiB stack Typst World/IdeWorld, SVG/PDF, jump, outline, autocomplete
-│   ├── project.rs             # Project tree, .typlite.json settings, ICML & minimal templates
+│   ├── main.rs                # CLI args, thread caps, loopback server startup, native tao+wry window
+│   ├── compiler.rs            # Background-priority 64 MiB stack Typst World/IdeWorld, lazy SVG cache, PDF, jump, outline, autocomplete
+│   ├── project.rs             # Project tree, .typlite.json settings + migration, ICML & minimal templates
 │   ├── env_info.rs            # Typst version, system CLI probe, package cache scan, fonts, read-only Git info
 │   ├── watcher.rs             # notify filesystem watcher with debounce & self-write suppression
 │   ├── state.rs               # Shared async state & WebSocket event broadcast
 │   ├── server.rs              # Axum JSON REST + WebSocket API & statically embedded web assets
 │   └── icon.rs                # Runtime window icon decoder
 └── web/                       # Zero-build-step frontend embedded into the binary via include_str!
-    ├── index.html             # Layout & modals
-    ├── style.css              # Light Editorial & Dark Slate themes
-    ├── editor.js              # Zero-dependency Typst highlighted editor + diagnostics + autocomplete
-    └── app.js                 # Workspace controller, SVG diffing, bidirectional jump, WebSocket sync
+    ├── index.html             # Layout, collapsible tree toolbar & modals
+    ├── style.css              # Light Editorial & Dark Slate themes, paint-only active line & pane containment
+    ├── editor.js              # Zero-dependency mode-aware incremental Typst editor + diagnostics + autocomplete
+    └── app.js                 # Workspace controller, collapsible tree, typing-idle scheduler, async <img> preview, jump & WS sync
 ```
 
 ### Local HTTP & WebSocket API
@@ -144,6 +150,13 @@ All UI features communicate with the Rust backend over a local loopback `axum` s
 - `GET /api/asset/{*path}`, `POST /api/images/upload`, `POST /api/images/paste`
 - `POST /api/jump/to-preview`, `POST /api/jump/to-source`, `POST /api/complete`
 - `GET /api/env`, `GET/PUT /api/settings`, `POST /api/reveal`, `WS /ws`
+
+---
+
+## Documentation & Changelog
+
+- See [CHANGELOG.md](CHANGELOG.md) for release notes and version history.
+- See [notes/README.md](notes/README.md) for the Typst engineering notebook covering architecture, design decisions, and latency benchmarks.
 
 ---
 

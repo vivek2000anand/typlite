@@ -116,7 +116,17 @@
           <div class="panel-actions">
             <button id="btn-new-file" class="mini-btn" title="New file">+ File</button>
             <button id="btn-new-folder" class="mini-btn" title="New folder">+ Folder</button>
-            <button id="btn-refresh-tree" class="mini-btn" title="Refresh & Recompile">↻</button>
+            <button id="btn-toggle-all-dirs" class="mini-btn mini-btn-icon panel-actions-right" title="Collapse all folders" aria-label="Collapse all folders">
+              <svg id="icon-collapse-all" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.5 3.5L8 7L11.5 3.5"/>
+                <path d="M4.5 12.5L8 9L11.5 12.5"/>
+              </svg>
+              <svg id="icon-expand-all" class="hidden" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.5 6.5L8 3L11.5 6.5"/>
+                <path d="M4.5 9.5L8 13L11.5 9.5"/>
+              </svg>
+            </button>
+            <button id="btn-refresh-tree" class="mini-btn mini-btn-icon" title="Refresh & Recompile">↻</button>
           </div>
           <div id="file-tree" class="file-tree"></div>
         </section>
@@ -247,7 +257,7 @@
         </div>
 
         <div class="preview-hint-bar">
-          <span>Click anywhere on a page to jump to its exact source line · Drag to select text</span>
+          <span>Click anywhere on a page to jump to its exact source line · Switch to PDF to select text</span>
         </div>
       </section>
     </main>
@@ -305,8 +315,8 @@
             <input id="set-images-dir" type="text" placeholder="images" />
           </label>
           <label class="form-field">
-            <span>Live Compile Debounce (ms)</span>
-            <input id="set-debounce" type="number" min="40" max="1500" step="20" />
+            <span>Compile Delay After Typing Stops (ms)</span>
+            <input id="set-debounce" type="number" min="50" max="3000" step="50" />
           </label>
           <label class="form-field">
             <span>Editor Font Size (px)</span>

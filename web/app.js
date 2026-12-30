@@ -14,11 +14,20 @@
     settings: null,
     openTabs: [], // array of relative paths
     activeFile: null,
+    collapsedDirs: new Set(), // relative folder paths currently collapsed in Files tree
     buffers: new Map(), // relPath -> { content, savedContent, dirty, externalChanged }
     pages: [], // PageMeta[]
-    pageSvgHashes: new Map(), // index -> rendered hash
+    pageDesiredHashes: new Map(), // index -> latest hash from compiler
+    pageRenderedHashes: new Map(), // index -> hash currently rendered in DOM
+    pageBlobUrls: new Map(), // index -> active object URL for <img> preview
+    visiblePages: new Set(), // indices near or inside preview viewport
+    previewPumpTimer: null,
+    previewPumpRunning: false,
+    pageObserver: null,
     diagnostics: [],
+    lastProblemsSig: "",
     outline: [],
+    lastOutlineSig: "",
     usedPackages: [],
     envInfo: null,
     zoomMode: "fit", // "fit" | "manual"
@@ -26,6 +35,19 @@
     previewMode: "vector", // "vector" | "pdf"
     syncCursor: true,
     compileTimer: null,
+    compileInFlight: false,
+    pendingBuffer: false,
+    editGeneration: 0,
+    lastInputAt: 0,
+    typingPending: false,
+    unsyncedPaths: new Set(),
+    svgFetchAbort: null,
+    acAbort: null,
+    searchTimer: null,
+    jumpTimer: null,
+    jumpAbort: null,
+    lastCursorLabel: "",
+    scrollIndicatorRaf: 0,
     autoSaveTimer: null,
     suppressNextSourceJump: false,
     searchCase: false,
@@ -86,7 +108,7 @@
   const editor = new window.TypliteEditor($("editor-mount"), {
     onChange: (newText) => handleEditorInput(newText),
     onCursor: (info) => handleCursorMove(info),
-    onAutocomplete: (offset, explicit) => requestAutocomplete(offset, explicit),
+    onAutocomplete: (offset, explicit, content) => requestAutocomplete(offset, explicit, content),
     onPasteImage: (blob, mime) => handleClipboardImagePaste(blob, mime)
   });
 
@@ -112,8 +134,32 @@
     state.project = project;
     state.settings = project.settings;
     state.openTabs = [];
+    state.collapsedDirs.clear();
     state.buffers.clear();
-    state.pageSvgHashes.clear();
+    clearTimeout(state.compileTimer);
+    state.compileTimer = null;
+    state.pendingBuffer = false;
+    state.editGeneration = 0;
+    state.lastInputAt = 0;
+    state.typingPending = false;
+    state.unsyncedPaths.clear();
+    pausePreviewWorkForTyping();
+    if (state.acAbort) {
+      state.acAbort.abort();
+      state.acAbort = null;
+    }
+    state.pageDesiredHashes.clear();
+    state.pageRenderedHashes.clear();
+    for (const url of state.pageBlobUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    state.pageBlobUrls.clear();
+    state.visiblePages.clear();
+    state.lastProblemsSig = "";
+    state.lastOutlineSig = "";
+    if (state.pageObserver) {
+      state.pageObserver.disconnect();
+    }
     $("pages-container").innerHTML = "";
 
     applySettingsToUi(state.settings);
@@ -153,7 +199,10 @@
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "compile_result") {
-          applyCompileResult(msg.result);
+          // Skip stale WS compile broadcasts while user is mid-typing; their own idle compile will supersede it.
+          if (!state.typingPending && !isTypingActive()) {
+            applyCompileResult(msg.result);
+          }
         } else if (msg.type === "external_change") {
           await handleExternalChange(msg);
         } else if (msg.type === "project_switched") {
@@ -296,43 +345,166 @@
     $("save-dot").classList.toggle("hidden", !(buf && buf.dirty));
   }
 
+  function getCompileDelayMs() {
+    const raw = Number(state.settings?.live_debounce_ms ?? 500);
+    if (!Number.isFinite(raw)) return 500;
+    return Math.max(50, Math.min(3000, raw));
+  }
+
+  function isTypingActive() {
+    return state.compileTimer !== null || state.typingPending || state.pendingBuffer;
+  }
+
+  function pausePreviewWorkForTyping() {
+    if (state.previewPumpTimer) {
+      clearTimeout(state.previewPumpTimer);
+      state.previewPumpTimer = null;
+    }
+    if (state.svgFetchAbort) {
+      state.svgFetchAbort.abort();
+      state.svgFetchAbort = null;
+    }
+  }
+
+  function scheduleIdleCompile(delayOverride = null) {
+    clearTimeout(state.compileTimer);
+    const delay = delayOverride !== null ? delayOverride : getCompileDelayMs();
+    state.compileTimer = setTimeout(() => {
+      state.compileTimer = null;
+      flushIdleCompile();
+    }, delay);
+  }
+
   function handleEditorInput(newText) {
     const path = state.activeFile;
     if (!path) return;
     const buf = state.buffers.get(path);
     if (!buf) return;
+    const wasDirty = buf.dirty;
     buf.content = newText;
     buf.dirty = buf.content !== buf.savedContent;
-    updateSaveButton();
-    renderEditorTabs();
-
-    if (!$("find-bar").classList.contains("hidden")) {
-      runSearch();
+    if (wasDirty !== buf.dirty) {
+      updateSaveButton();
+      renderEditorTabs();
     }
 
-    // Debounced live Typst compilation (like typst watch, zero disk thrash)
-    clearTimeout(state.compileTimer);
-    const delay = state.settings?.live_debounce_ms ?? 120;
-    setCompileStatus("busy", "Compiling…");
-    state.compileTimer = setTimeout(async () => {
-      try {
-        const res = await api("/api/buffer", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path, content: newText, compile: true })
-        });
-        if (res.compile) {
-          applyCompileResult(res.compile);
-        }
-      } catch (e) {
-        setCompileStatus("err", "Compile failed");
-      }
-    }, delay);
+    if (!$("find-bar").classList.contains("hidden")) {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(runSearch, 120);
+    }
 
-    // Optional auto-save after short pause
+    // Typing-always-wins gate: pause preview SVG work immediately and wait for a real pause before compiling.
+    state.editGeneration += 1;
+    state.lastInputAt = performance.now();
+    state.unsyncedPaths.add(path);
+    state.pendingBuffer = false;
+    pausePreviewWorkForTyping();
+
+    if (!state.typingPending) {
+      state.typingPending = true;
+      if (!state.compileInFlight) {
+        setCompileStatus("pending", "Waiting…");
+      }
+    }
+
+    scheduleIdleCompile();
+
+    // Optional auto-save after longer pause
     if (state.settings?.auto_save) {
       clearTimeout(state.autoSaveTimer);
-      state.autoSaveTimer = setTimeout(() => saveActiveFile(true), 1200);
+      state.autoSaveTimer = setTimeout(() => saveActiveFile(true), Math.max(1200, getCompileDelayMs() + 700));
+    }
+  }
+
+  async function flushIdleCompile() {
+    // Double-check that the full typing-idle window has genuinely elapsed since the last keystroke.
+    if (state.lastInputAt > 0) {
+      const elapsed = performance.now() - state.lastInputAt;
+      const delay = getCompileDelayMs();
+      if (elapsed < delay - 10) {
+        scheduleIdleCompile(Math.ceil(delay - elapsed));
+        return;
+      }
+    }
+
+    if (state.unsyncedPaths.size === 0) {
+      state.typingPending = false;
+      return;
+    }
+
+    if (state.compileInFlight) {
+      // Wait for current compile to settle; `finally` will re-check the typing-idle window before firing.
+      state.pendingBuffer = true;
+      return;
+    }
+
+    const reqGen = state.editGeneration;
+    const pathsToSync = Array.from(state.unsyncedPaths);
+    const primaryPath = pathsToSync.includes(state.activeFile)
+      ? state.activeFile
+      : pathsToSync[pathsToSync.length - 1];
+    const primaryBuf = state.buffers.get(primaryPath);
+    if (!primaryBuf) {
+      state.unsyncedPaths.delete(primaryPath);
+      state.typingPending = false;
+      return;
+    }
+
+    // Clear unsynced flags *before* awaiting so any new keystroke during compile re-adds its path cleanly.
+    const secondaryUpdates = [];
+    for (const p of pathsToSync) {
+      state.unsyncedPaths.delete(p);
+      if (p !== primaryPath) {
+        const b = state.buffers.get(p);
+        if (b) secondaryUpdates.push({ path: p, content: b.content });
+      }
+    }
+    const primaryContent = primaryBuf.content;
+
+    state.compileInFlight = true;
+    state.pendingBuffer = false;
+    state.typingPending = false;
+    setCompileStatus("busy", "Compiling…");
+    try {
+      for (const sec of secondaryUpdates) {
+        await api("/api/buffer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: sec.path, content: sec.content, compile: false })
+        });
+      }
+      const res = await api("/api/buffer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: primaryPath, content: primaryContent, compile: true })
+      });
+
+      // If the user resumed typing while this compile was running, discard stale UI/SVG updates
+      // so the editor never stutters mid-typing; the newly armed idle timer will compile the latest text.
+      if (reqGen !== state.editGeneration || state.compileTimer !== null) {
+        state.typingPending = true;
+        setCompileStatus("pending", "Waiting…");
+      } else if (res.compile) {
+        applyCompileResult(res.compile);
+      }
+    } catch (e) {
+      if (reqGen === state.editGeneration && state.compileTimer === null) {
+        setCompileStatus("err", "Compile failed");
+      }
+    } finally {
+      state.compileInFlight = false;
+      if (state.pendingBuffer || (state.unsyncedPaths.size > 0 && state.compileTimer === null)) {
+        state.pendingBuffer = false;
+        const elapsed = state.lastInputAt > 0 ? performance.now() - state.lastInputAt : Infinity;
+        const remaining = Math.max(0, getCompileDelayMs() - elapsed);
+        if (remaining <= 10) {
+          flushIdleCompile();
+        } else {
+          state.typingPending = true;
+          setCompileStatus("pending", "Waiting…");
+          scheduleIdleCompile(Math.ceil(remaining));
+        }
+      }
     }
   }
 
@@ -341,6 +513,12 @@
     if (!path) return;
     const buf = state.buffers.get(path);
     if (!buf) return;
+    clearTimeout(state.compileTimer);
+    state.compileTimer = null;
+    state.pendingBuffer = false;
+    state.typingPending = false;
+    state.editGeneration += 1;
+    state.unsyncedPaths.delete(path);
     try {
       const res = await api("/api/file", {
         method: "PUT",
@@ -428,7 +606,11 @@
     renderPreviewPages(state.pages);
 
     if (state.previewMode === "pdf" && result.ok) {
-      refreshPdfIframe();
+      setTimeout(() => {
+        if (!isTypingActive() && state.previewMode === "pdf") {
+          refreshPdfIframe();
+        }
+      }, 24);
     }
   }
 
@@ -439,6 +621,13 @@
   }
 
   function renderProblems(errCount, warnCount) {
+    const sig = state.diagnostics
+      .map((d) => `${d.severity}:${d.package || ""}:${d.file || ""}:${d.line}:${d.col}:${d.message}`)
+      .join("|");
+    if (sig === state.lastProblemsSig && state.lastProblemsSig !== "") return;
+    if (sig === "" && state.lastProblemsSig === "__EMPTY__") return;
+    state.lastProblemsSig = sig === "" ? "__EMPTY__" : sig;
+
     const badge = $("problems-badge");
     if (errCount > 0) {
       badge.className = "problems-badge err";
@@ -490,6 +679,13 @@
   }
 
   function renderOutline() {
+    const sig = state.outline
+      .map((it) => `${it.level}:${it.file}:${it.line}:${it.title}`)
+      .join("|");
+    if (sig === state.lastOutlineSig && state.lastOutlineSig !== "") return;
+    if (sig === "" && state.lastOutlineSig === "__EMPTY__") return;
+    state.lastOutlineSig = sig === "" ? "__EMPTY__" : sig;
+
     const host = $("outline-list");
     host.innerHTML = "";
     if (!state.outline.length) {
@@ -526,19 +722,84 @@
     });
   }
 
+  function collectDirPaths(entries, out = []) {
+    for (const item of entries || []) {
+      if (item.is_dir) {
+        out.push(item.path);
+        if (item.children && item.children.length) {
+          collectDirPaths(item.children, out);
+        }
+      }
+    }
+    return out;
+  }
+
+  function expandAncestors(relPath) {
+    const parts = String(relPath || "").split("/");
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      state.collapsedDirs.delete(cur);
+    }
+  }
+
+  function updateCollapseAllButton() {
+    const btn = $("btn-toggle-all-dirs");
+    if (!btn) return;
+    const allDirs = collectDirPaths(state.project?.files || []);
+    btn.disabled = allDirs.length === 0;
+    const allCollapsed = allDirs.length > 0 && allDirs.every((p) => state.collapsedDirs.has(p));
+    const label = allCollapsed ? "Expand all folders" : "Collapse all folders";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    $("icon-collapse-all")?.classList.toggle("hidden", allCollapsed);
+    $("icon-expand-all")?.classList.toggle("hidden", !allCollapsed);
+  }
+
+  function toggleAllDirs() {
+    const allDirs = collectDirPaths(state.project?.files || []);
+    if (!allDirs.length) return;
+    const allCollapsed = allDirs.every((p) => state.collapsedDirs.has(p));
+    if (allCollapsed) {
+      state.collapsedDirs.clear();
+    } else {
+      for (const p of allDirs) state.collapsedDirs.add(p);
+    }
+    document.querySelectorAll("#file-tree .tree-row-dir").forEach((row) => {
+      const collapsed = state.collapsedDirs.has(row.dataset.path);
+      row.classList.toggle("collapsed", collapsed);
+      row.setAttribute("aria-expanded", String(!collapsed));
+      const next = row.nextElementSibling;
+      if (next && next.classList.contains("tree-children")) {
+        next.classList.toggle("hidden", collapsed);
+      }
+    });
+    updateCollapseAllButton();
+  }
+
   function renderFileTree(entries) {
     const host = $("file-tree");
+    const prevScrollTop = host.scrollTop;
     host.innerHTML = "";
-    const renderLevel = (items, depth) => {
+
+    const existingDirs = new Set();
+    const renderLevel = (items, depth, container) => {
       for (const item of items) {
+        const isCollapsed = item.is_dir && state.collapsedDirs.has(item.path);
+        if (item.is_dir) existingDirs.add(item.path);
+
         const row = document.createElement("div");
-        row.className = "tree-row";
+        row.className = "tree-row" + (item.is_dir ? " tree-row-dir" : "") + (isCollapsed ? " collapsed" : "");
         row.dataset.path = item.path;
+        row.title = item.path;
         row.style.paddingLeft = `${8 + depth * 14}px`;
+        if (item.is_dir) {
+          row.setAttribute("aria-expanded", String(!isCollapsed));
+        }
 
         const isMain = !item.is_dir && item.path === state.settings?.main_file;
-        const icon = item.is_dir
-          ? "▸"
+        const iconHtml = item.is_dir
+          ? `<svg class="tree-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 2.5L8 6L4.5 9.5"/></svg>`
           : item.ext === "typ"
           ? "𝐓"
           : item.ext === "bib"
@@ -548,7 +809,7 @@
           : "·";
 
         row.innerHTML = `
-          <span class="tree-icon">${icon}</span>
+          <span class="tree-icon">${iconHtml}</span>
           <span class="tree-row-name">${escapeHtml(item.name)}</span>
           ${isMain ? `<span class="tree-main-badge">MAIN</span>` : ""}
           <span class="tree-row-actions">
@@ -557,6 +818,16 @@
             <button class="tree-act" data-act="delete" title="Delete">×</button>
           </span>
         `;
+
+        container.appendChild(row);
+
+        let childContainer = null;
+        if (item.is_dir && item.children && item.children.length) {
+          childContainer = document.createElement("div");
+          childContainer.className = "tree-children" + (isCollapsed ? " hidden" : "");
+          renderLevel(item.children, depth + 1, childContainer);
+          container.appendChild(childContainer);
+        }
 
         row.addEventListener("click", async (e) => {
           const actBtn = e.target.closest(".tree-act");
@@ -568,19 +839,33 @@
             else if (act === "delete") await promptDeleteFile(item.path);
             return;
           }
-          if (!item.is_dir) {
+          if (item.is_dir) {
+            const nowCollapsed = !state.collapsedDirs.has(item.path);
+            if (nowCollapsed) {
+              state.collapsedDirs.add(item.path);
+            } else {
+              state.collapsedDirs.delete(item.path);
+            }
+            row.classList.toggle("collapsed", nowCollapsed);
+            row.setAttribute("aria-expanded", String(!nowCollapsed));
+            if (childContainer) {
+              childContainer.classList.toggle("hidden", nowCollapsed);
+            }
+            updateCollapseAllButton();
+          } else {
             openFile(item.path);
           }
         });
-
-        host.appendChild(row);
-        if (item.is_dir && item.children && item.children.length) {
-          renderLevel(item.children, depth + 1);
-        }
       }
     };
-    renderLevel(entries, 0);
+
+    renderLevel(entries, 0, host);
+    for (const p of Array.from(state.collapsedDirs)) {
+      if (!existingDirs.has(p)) state.collapsedDirs.delete(p);
+    }
+    host.scrollTop = prevScrollTop;
     highlightActiveTreeRow();
+    updateCollapseAllButton();
   }
 
   function highlightActiveTreeRow() {
@@ -619,6 +904,7 @@
       });
       state.project.files = res.files;
       state.project.images = res.images;
+      expandAncestors(res.path);
       renderFileTree(res.files);
       if (!isDir) await openFile(res.path);
       toast(`Created ${res.path}`);
@@ -638,6 +924,17 @@
       });
       state.project.files = res.files;
       state.project.images = res.images;
+      const prefix = `${oldPath}/`;
+      for (const p of Array.from(state.collapsedDirs)) {
+        if (p === oldPath) {
+          state.collapsedDirs.delete(p);
+          state.collapsedDirs.add(res.to);
+        } else if (p.startsWith(prefix)) {
+          state.collapsedDirs.delete(p);
+          state.collapsedDirs.add(`${res.to}/${p.slice(prefix.length)}`);
+        }
+      }
+      expandAncestors(res.to);
       renderFileTree(res.files);
       renderImagesGrid(res.images);
       if (state.activeFile === oldPath) {
@@ -656,6 +953,10 @@
       const res = await api(`/api/file?path=${encodeURIComponent(path)}`, { method: "DELETE" });
       state.project.files = res.files;
       state.project.images = res.images;
+      const delPrefix = `${path}/`;
+      for (const p of Array.from(state.collapsedDirs)) {
+        if (p === path || p.startsWith(delPrefix)) state.collapsedDirs.delete(p);
+      }
       state.buffers.delete(path);
       closeTab(path);
       renderFileTree(res.files);
@@ -751,9 +1052,10 @@
   }
 
   // ==================== Preview Rendering & Bidirectional Jump ====================
-  function computePageDisplayWidth(pageMeta) {
-    const scrollEl = $("preview-scroll");
-    const avail = Math.max(240, scrollEl.clientWidth - 48);
+  function computePageDisplayWidth(pageMeta, availOverride = null) {
+    const avail = availOverride !== null
+      ? availOverride
+      : Math.max(240, $("preview-scroll").clientWidth - 48);
     if (state.zoomMode === "fit") {
       return Math.min(avail, 860);
     }
@@ -761,14 +1063,165 @@
     return pageMeta.width_pt * (96 / 72) * state.zoomScale;
   }
 
+  function ensurePageObserver() {
+    if (state.pageObserver) return state.pageObserver;
+    state.pageObserver = new IntersectionObserver(
+      (entries) => {
+        let added = false;
+        for (const entry of entries) {
+          const idx = Number(entry.target.dataset.page);
+          if (entry.isIntersecting) {
+            state.visiblePages.add(idx);
+            added = true;
+          } else {
+            state.visiblePages.delete(idx);
+          }
+        }
+        if (added && !isTypingActive()) {
+          schedulePreviewPump(16);
+        }
+      },
+      {
+        root: $("preview-scroll"),
+        rootMargin: "300px 0px"
+      }
+    );
+    return state.pageObserver;
+  }
+
+  function schedulePreviewPump(delayMs = 16) {
+    if (isTypingActive()) return;
+    if (state.previewPumpRunning || state.previewPumpTimer !== null) return;
+    state.previewPumpTimer = setTimeout(() => {
+      state.previewPumpTimer = null;
+      pumpPreviewPages();
+    }, delayMs);
+  }
+
+  function pickNextStaleVisiblePage(forceIdx = null) {
+    const host = $("pages-container");
+    if (forceIdx !== null) {
+      const card = host.children[forceIdx];
+      const desired = state.pageDesiredHashes.get(forceIdx);
+      if (card && desired && state.pageRenderedHashes.get(forceIdx) !== desired) {
+        return { card, pageIdx: forceIdx, desired };
+      }
+    }
+
+    const candidates = state.visiblePages.size > 0
+      ? Array.from(state.visiblePages)
+      : [0, 1].filter((i) => i < state.pages.length);
+
+    const scrollEl = $("preview-scroll");
+    const viewMid = scrollEl.scrollTop + scrollEl.clientHeight * 0.5;
+
+    let best = null;
+    let bestDist = Infinity;
+    for (const idx of candidates) {
+      const desired = state.pageDesiredHashes.get(idx);
+      if (!desired || state.pageRenderedHashes.get(idx) === desired) continue;
+      const card = host.children[idx];
+      if (!card) continue;
+      const cardMid = card.offsetTop + card.offsetHeight * 0.5;
+      const dist = Math.abs(cardMid - viewMid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = { card, pageIdx: idx, desired };
+      }
+    }
+    return best;
+  }
+
+  async function pumpPreviewPages(forceIdx = null) {
+    if (state.previewPumpRunning) return;
+    if (forceIdx === null && isTypingActive()) return;
+
+    const next = pickNextStaleVisiblePage(forceIdx);
+    if (!next) return;
+
+    state.previewPumpRunning = true;
+    if (!state.svgFetchAbort || state.svgFetchAbort.signal.aborted) {
+      state.svgFetchAbort = new AbortController();
+    }
+    const signal = state.svgFetchAbort.signal;
+    let blobUrl = null;
+    try {
+      const res = await fetch(
+        `/api/page/${next.pageIdx}?h=${encodeURIComponent(next.desired)}`,
+        { signal }
+      );
+      if (!res.ok || signal.aborted) return;
+      const blob = await res.blob();
+      if (signal.aborted || (forceIdx === null && isTypingActive())) return;
+      if (state.pageDesiredHashes.get(next.pageIdx) !== next.desired) return;
+
+      // Render each page as a single isolated <img> (decoded off the editor's DOM tree)
+      // instead of injecting 4,000-15,000 inline <svg>/<use> DOM nodes + ShadowRoots.
+      blobUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.className = "page-svg-img";
+      img.decoding = "async";
+      img.draggable = false;
+      img.alt = `Page ${next.pageIdx + 1}`;
+      img.src = blobUrl;
+      if (typeof img.decode === "function") {
+        await img.decode();
+      }
+
+      if (
+        signal.aborted ||
+        (forceIdx === null && isTypingActive()) ||
+        state.pageDesiredHashes.get(next.pageIdx) !== next.desired
+      ) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+        return;
+      }
+
+      const svgHost = next.card.querySelector(".page-svg-host");
+      if (svgHost) {
+        const prevUrl = state.pageBlobUrls.get(next.pageIdx);
+        svgHost.replaceChildren(img);
+        state.pageBlobUrls.set(next.pageIdx, blobUrl);
+        state.pageRenderedHashes.set(next.pageIdx, next.desired);
+        blobUrl = null;
+        if (prevUrl) {
+          setTimeout(() => URL.revokeObjectURL(prevUrl), 0);
+        }
+      }
+    } catch (_) {
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+      }
+    } finally {
+      state.previewPumpRunning = false;
+      // Yield cleanly back to the event loop before pumping the next visible page so keystrokes always win
+      if (!isTypingActive() && pickNextStaleVisiblePage() !== null) {
+        schedulePreviewPump(24);
+      }
+    }
+  }
+
   async function renderPreviewPages(pages) {
     const host = $("pages-container");
+    const observer = ensurePageObserver();
     // Remove extra cards if page count shrank
     while (host.children.length > pages.length) {
       const idx = host.children.length - 1;
+      observer.unobserve(host.lastElementChild);
       host.removeChild(host.lastElementChild);
-      state.pageSvgHashes.delete(idx);
+      state.pageDesiredHashes.delete(idx);
+      state.pageRenderedHashes.delete(idx);
+      const oldUrl = state.pageBlobUrls.get(idx);
+      if (oldUrl) {
+        URL.revokeObjectURL(oldUrl);
+        state.pageBlobUrls.delete(idx);
+      }
+      state.visiblePages.delete(idx);
     }
+
+    // Read container width ONCE before the loop to avoid per-page layout thrashing
+    const availWidth = Math.max(240, $("preview-scroll").clientWidth - 48);
 
     for (let i = 0; i < pages.length; i++) {
       const meta = pages[i];
@@ -780,49 +1233,39 @@
         card.innerHTML = `<div class="page-svg-host"></div><span class="page-number-chip">Page ${i + 1}</span>`;
         attachPageClickHandler(card);
         host.appendChild(card);
+        observer.observe(card);
       }
 
       card.dataset.widthPt = String(meta.width_pt);
       card.dataset.heightPt = String(meta.height_pt);
-      sizePageCard(card, meta);
-
-      if (state.pageSvgHashes.get(i) !== meta.hash) {
-        state.pageSvgHashes.set(i, meta.hash);
-        fetchAndInjectPageSvg(card, i, meta.hash);
-      }
+      sizePageCard(card, meta, availWidth);
+      state.pageDesiredHashes.set(i, meta.hash);
     }
 
     updateVisiblePageIndicator();
+    if (!isTypingActive()) {
+      schedulePreviewPump(16);
+    }
   }
 
-  function sizePageCard(card, meta) {
-    const w = computePageDisplayWidth(meta);
+  function sizePageCard(card, meta, availOverride = null) {
+    const w = computePageDisplayWidth(meta, availOverride);
     const h = w * (meta.height_pt / Math.max(1, meta.width_pt));
-    card.style.width = `${w}px`;
-    card.style.height = `${h}px`;
+    const wStr = `${w}px`;
+    const hStr = `${h}px`;
+    if (card.style.width !== wStr) card.style.width = wStr;
+    if (card.style.height !== hStr) card.style.height = hStr;
   }
 
   function resizeAllPageCards() {
     const host = $("pages-container");
+    const availWidth = Math.max(240, $("preview-scroll").clientWidth - 48);
     for (let i = 0; i < state.pages.length; i++) {
       const card = host.children[i];
-      if (card) sizePageCard(card, state.pages[i]);
+      if (card) sizePageCard(card, state.pages[i], availWidth);
     }
     $("zoom-label").textContent = state.zoomMode === "fit" ? "Fit" : `${Math.round(state.zoomScale * 100)}%`;
     $("btn-zoom-fit").classList.toggle("active", state.zoomMode === "fit");
-  }
-
-  async function fetchAndInjectPageSvg(card, pageIdx, expectedHash) {
-    try {
-      const res = await fetch(`/api/page/${pageIdx}?h=${encodeURIComponent(expectedHash)}`);
-      if (!res.ok) return;
-      const svgText = await res.text();
-      if (state.pageSvgHashes.get(pageIdx) !== expectedHash) return;
-      const svgHost = card.querySelector(".page-svg-host");
-      if (svgHost) {
-        svgHost.innerHTML = svgText;
-      }
-    } catch (_) {}
   }
 
   function attachPageClickHandler(card) {
@@ -879,12 +1322,19 @@
     if (state.previewMode !== "vector") {
       setPreviewMode("vector");
     }
+    if (state.jumpAbort) {
+      state.jumpAbort.abort();
+    }
+    const ctrl = new AbortController();
+    state.jumpAbort = ctrl;
     try {
       const res = await api("/api/jump/to-preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file, offset_utf16: offsetUtf16 })
+        body: JSON.stringify({ file, offset_utf16: offsetUtf16 }),
+        signal: ctrl.signal
       });
+      if (ctrl.signal.aborted) return;
       if (res.targets && res.targets.length > 0) {
         scrollToPreviewTarget(res.targets[0]);
       }
@@ -894,6 +1344,7 @@
   function scrollToPreviewTarget(target) {
     const card = $("pages-container").children[target.page];
     if (!card) return;
+    pumpPreviewPages(target.page);
     const heightPt = Number(card.dataset.heightPt) || 792;
     const relY = Math.max(0, Math.min(1, target.y_pt / heightPt));
     const scrollEl = $("preview-scroll");
@@ -917,25 +1368,45 @@
   }
 
   function handleCursorMove(info) {
-    $("cursor-pos").textContent = `Ln ${info.line}, Col ${info.col}`;
+    const label = `Ln ${info.line}, Col ${info.col}`;
+    if (label !== state.lastCursorLabel) {
+      state.lastCursorLabel = label;
+      $("cursor-pos").textContent = label;
+    }
     if (info.fromClick && state.syncCursor && !state.suppressNextSourceJump && state.activeFile) {
       if (fileExt(state.activeFile) === "typ") {
-        jumpSourceToPreview(state.activeFile, info.offset);
+        // Defer preview jump slightly so cursor placement + active-line paint finish first
+        clearTimeout(state.jumpTimer);
+        const file = state.activeFile;
+        const offset = info.offset;
+        state.jumpTimer = setTimeout(() => {
+          jumpSourceToPreview(file, offset);
+        }, 35);
       }
     }
   }
 
-  async function requestAutocomplete(offsetUtf16, explicit) {
+  async function requestAutocomplete(offsetUtf16, explicit, content = null) {
     if (!state.activeFile) return null;
+    if (state.acAbort) {
+      state.acAbort.abort();
+    }
+    const ctrl = new AbortController();
+    state.acAbort = ctrl;
     try {
+      const payload = {
+        file: state.activeFile,
+        offset_utf16: offsetUtf16,
+        explicit
+      };
+      if (typeof content === "string") {
+        payload.content = content;
+      }
       return await api("/api/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          file: state.activeFile,
-          offset_utf16: offsetUtf16,
-          explicit
-        })
+        body: JSON.stringify(payload),
+        signal: ctrl.signal
       });
     } catch (_) {
       return null;
@@ -1159,7 +1630,7 @@
     }
     $("set-output-pdf").value = s.output_pdf || "";
     $("set-images-dir").value = s.images_dir || "images";
-    $("set-debounce").value = String(s.live_debounce_ms ?? 120);
+    $("set-debounce").value = String(s.live_debounce_ms ?? 500);
     $("set-font-size").value = String(s.font_size ?? 14);
     $("set-theme").value = s.theme || "light";
     $("set-custom-fonts").value = (s.custom_font_paths || []).join("\n");
@@ -1185,10 +1656,11 @@
       .map((l) => l.trim())
       .filter(Boolean);
     const next = {
+      settings_version: Math.max(1, Number(state.settings?.settings_version) || 1),
       main_file: $("set-main-file").value || "main.typ",
       output_pdf: $("set-output-pdf").value.trim(),
       images_dir: $("set-images-dir").value.trim() || "images",
-      live_debounce_ms: Math.max(40, Math.min(2000, Number($("set-debounce").value) || 120)),
+      live_debounce_ms: Math.max(50, Math.min(3000, Number($("set-debounce").value) || 500)),
       font_size: Math.max(11, Math.min(24, Number($("set-font-size").value) || 14)),
       theme: $("set-theme").value || "light",
       custom_font_paths: customFonts,
@@ -1505,6 +1977,7 @@
     // Sidebar file & image buttons
     $("btn-new-file").addEventListener("click", () => promptCreateFile(false));
     $("btn-new-folder").addEventListener("click", () => promptCreateFile(true));
+    $("btn-toggle-all-dirs").addEventListener("click", toggleAllDirs);
     $("btn-refresh-tree").addEventListener("click", async () => {
       const data = await api("/api/project");
       state.project.files = data.project.files;
@@ -1617,7 +2090,13 @@
     $("mode-vector").addEventListener("click", () => setPreviewMode("vector"));
     $("mode-pdf").addEventListener("click", () => setPreviewMode("pdf"));
 
-    $("preview-scroll").addEventListener("scroll", updateVisiblePageIndicator, { passive: true });
+    $("preview-scroll").addEventListener("scroll", () => {
+      if (state.scrollIndicatorRaf) return;
+      state.scrollIndicatorRaf = requestAnimationFrame(() => {
+        state.scrollIndicatorRaf = 0;
+        updateVisiblePageIndicator();
+      });
+    }, { passive: true });
     $("preview-scroll").addEventListener(
       "wheel",
       (e) => {

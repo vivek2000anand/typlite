@@ -3,10 +3,19 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const SETTINGS_FILENAME: &str = ".typlite.json";
+pub const DEFAULT_LIVE_DEBOUNCE_MS: u64 = 500;
+const LEGACY_LIVE_DEBOUNCE_MS: u64 = 120;
+pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+
+fn legacy_settings_version() -> u32 {
+    0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
+    #[serde(default = "legacy_settings_version")]
+    pub settings_version: u32,
     pub main_file: String,
     pub output_pdf: String,
     pub images_dir: String,
@@ -24,10 +33,11 @@ pub struct ProjectSettings {
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             main_file: "main.typ".to_string(),
             output_pdf: String::new(), // empty => <main_stem>.pdf
             images_dir: "images".to_string(),
-            live_debounce_ms: 120,
+            live_debounce_ms: DEFAULT_LIVE_DEBOUNCE_MS,
             auto_save: false,
             auto_build_on_save: false,
             follow_cursor: true,
@@ -98,10 +108,18 @@ pub fn record_recent_project(project_root: &Path) -> AppConfig {
 
 pub fn load_project_settings(root: &Path) -> ProjectSettings {
     let path = root.join(SETTINGS_FILENAME);
-    let mut settings: ProjectSettings = fs::read_to_string(&path)
-        .ok()
+    let raw = fs::read_to_string(&path).ok();
+    let had_file = raw.is_some();
+    let mut settings: ProjectSettings = raw
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+
+    // Migrate untouched legacy default debounce (120 ms) from pre-v1 `.typlite.json` files
+    // to the new typing-idle default (500 ms), while preserving any custom value.
+    if had_file && settings.settings_version == 0 && settings.live_debounce_ms == LEGACY_LIVE_DEBOUNCE_MS {
+        settings.live_debounce_ms = DEFAULT_LIVE_DEBOUNCE_MS;
+    }
+    settings.settings_version = settings.settings_version.max(CURRENT_SETTINGS_VERSION);
 
     // If configured main_file doesn't exist, auto-detect a sensible `.typ` entry file.
     if !root.join(&settings.main_file).is_file() {
@@ -114,7 +132,9 @@ pub fn load_project_settings(root: &Path) -> ProjectSettings {
 
 pub fn save_project_settings(root: &Path, settings: &ProjectSettings) -> Result<(), String> {
     let path = root.join(SETTINGS_FILENAME);
-    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let mut to_save = settings.clone();
+    to_save.settings_version = to_save.settings_version.max(CURRENT_SETTINGS_VERSION);
+    let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
 }
 

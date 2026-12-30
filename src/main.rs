@@ -72,6 +72,20 @@ fn parse_args() -> CliArgs {
 
 fn main() {
     let args = parse_args();
+
+    // Cap Rayon's global pool before any threads spawn so Typst compilation never saturates
+    // all logical cores and starves the native window or WebView2 editor UI on Windows.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let rayon_threads = (cores / 2).clamp(1, 4);
+        // SAFETY: invoked at process startup before spawning any background threads.
+        unsafe {
+            std::env::set_var("RAYON_NUM_THREADS", rayon_threads.to_string());
+        }
+    }
+
     let (project_root, main_override) = match project::resolve_startup_project(args.project_path) {
         Ok(pair) => pair,
         Err(err) => {
@@ -94,6 +108,7 @@ fn main() {
         .name("typlite-server".to_string())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .expect("failed to build Tokio runtime");

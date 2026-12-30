@@ -477,11 +477,18 @@ async fn api_get_pdf(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct PageSvgQuery {
+    #[serde(default)]
+    h: Option<String>,
+}
+
 async fn api_get_page_svg(
     State(state): State<AppState>,
     AxumPath(index): AxumPath<usize>,
+    Query(q): Query<PageSvgQuery>,
 ) -> Response {
-    match state.engine.get_page_svg(index).await {
+    match state.engine.get_page_svg(index, q.h).await {
         Some((svg, hash)) => (
             StatusCode::OK,
             [
@@ -660,6 +667,8 @@ struct CompleteReq {
     offset_utf16: usize,
     #[serde(default)]
     explicit: bool,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 async fn api_complete(
@@ -668,7 +677,7 @@ async fn api_complete(
 ) -> impl IntoResponse {
     let res = state
         .engine
-        .complete(req.file, req.offset_utf16, req.explicit)
+        .complete(req.file, req.offset_utf16, req.explicit, req.content)
         .await;
     Json(res)
 }
@@ -693,8 +702,11 @@ async fn api_get_settings(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn api_put_settings(
     State(state): State<AppState>,
-    Json(new_settings): Json<ProjectSettings>,
+    Json(mut new_settings): Json<ProjectSettings>,
 ) -> Response {
+    new_settings.settings_version = new_settings
+        .settings_version
+        .max(crate::project::CURRENT_SETTINGS_VERSION);
     let (root, main_changed, fonts_changed) = {
         let mut ctx = state.ctx.write().await;
         let main_changed = ctx.settings.main_file != new_settings.main_file;
