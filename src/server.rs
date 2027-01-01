@@ -21,6 +21,7 @@ use std::time::Instant;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const EDITOR_JS: &str = include_str!("../web/editor.js");
+const MARKDOWN_EDITOR_JS: &str = include_str!("../web/markdown_editor.js");
 const APP_JS: &str = include_str!("../web/app.js");
 
 pub fn build_router(state: AppState) -> Router {
@@ -29,6 +30,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
         .route("/editor.js", get(serve_editor_js))
+        .route("/markdown_editor.js", get(serve_markdown_editor_js))
         .route("/app.js", get(serve_app_js))
         .route("/icon.svg", get(serve_icon_svg))
         .route("/favicon.ico", get(serve_favicon))
@@ -80,6 +82,13 @@ async fn serve_editor_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         EDITOR_JS,
+    )
+}
+
+async fn serve_markdown_editor_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        MARKDOWN_EDITOR_JS,
     )
 }
 

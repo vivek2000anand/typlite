@@ -25,6 +25,8 @@
   - Mode-aware incremental Typst lexer separating `markup` prose from `#code`, `$math$`, raw blocks, and nested comments — English prose words, quotes, and numbers stay clean while Typst syntax highlights with surgical per-line DOM patching.
   - Inline wavy red/amber squiggles with hover popovers + clickable **Problems** drawer showing Typst error hints and traces.
   - Mode-aware debounced autocomplete (`Ctrl+Space` or `#`/`@`/`<` triggers) powered directly by `typst_ide::autocomplete`.
+- **Opt-In Rich Text Mode for Markdown (`.md` / `.markdown`)**
+  - Toggle `Raw | Rich` directly in the editor header when viewing Markdown files (hidden automatically for `.typ` and other files) for visual editing with a compact formatting toolbar, live Markdown block shortcuts, interactive checklists, GFM tables, project-relative images, and verbatim preservation of raw HTML blocks.
 - **Organized Project Sidebar (Collapsible Folders, Images & Live Outline)**
   - **Files:** Collapsible nested folders (click any folder to collapse/expand, plus a **Collapse All / Expand All** toolbar toggle), create/rename/delete, and one-click `MAIN` entry-file switching.
   - **Images:** Supports `.svg`, `.png`, `.jpg`/`.jpeg`, `.webp`, and `.gif` with thumbnail gallery, native file picker, drag-and-drop upload, `Ctrl+V` clipboard screenshot paste directly into `images/paste-*.png`, and one-click `Insert #figure`.
@@ -139,6 +141,7 @@ typlite/
     ├── index.html             # Layout, collapsible tree toolbar & modals
     ├── style.css              # Light Editorial & Dark Slate themes, paint-only active line & pane containment
     ├── editor.js              # Zero-dependency mode-aware incremental Typst editor + diagnostics + autocomplete
+    ├── markdown_editor.js     # Zero-dependency opt-in Rich Text WYSIWYG editor for .md / .markdown files
     └── app.js                 # Workspace controller, collapsible tree, typing-idle scheduler, async <img> preview, jump & WS sync
 ```
 

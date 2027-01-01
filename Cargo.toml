@@ -1,6 +1,6 @@
 [package]
 name = "typlite"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Lightweight local Typst editor with live preview and bidirectional jump"
 license-file = "LICENSE"

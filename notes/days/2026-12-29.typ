@@ -113,3 +113,16 @@ In the Files sidebar, every folder previously rendered permanently expanded with
 
 === Verification
 - Verified all 7 DOM fold/unfold, nested-state preservation, file-click, and collapse-all/expand-all assertions against `web/app.js`, rebuilt `dist/typlite.exe` (`16.91 s`), and probed embedded assets via `dist/typlite.exe --web --no-open`.
+
+== Follow-Up (Part 4): Rich Text Editing Mode for Markdown Files
+
+=== Request
+Provide an opt-in Rich Text editing mode exclusively for Markdown (`.md` / `.markdown`) files so users can edit Markdown visually without raw Markdown syntax, while leaving `.typ` and other source files unchanged.
+
+=== Changes Implemented (`web/markdown_editor.js`, `src/server.rs`, `web/index.html`, `web/style.css`, `web/app.js`)
+- *Zero-dependency Rich Markdown editor (`web/markdown_editor.js`, served at `/markdown_editor.js`):* Implemented bidirectional Markdown `<->` semantic HTML conversion (headings, bold/italic/strikethrough, inline code, `snake_case` protection, fenced code blocks with language tags, nested bullet/numbered lists, interactive task checklists, blockquotes, aligned GFM tables, links, project-relative images resolved via `/api/asset/`, horizontal rules, and verbatim preservation of raw HTML blocks such as centered README headers).
+- *WYSIWYG toolbar & live Markdown shortcuts:* Added a compact formatting toolbar (`P`, `H1`-`H3`, `B`, `I`, `S`, `</> `, bullet/numbered/checklist, quote, code block, HR, link) with active-state tracking, `Ctrl+B`/`Ctrl+I`/`Ctrl+K`/#raw("Ctrl+`") formatting shortcuts (intercepting `Ctrl+B` only inside Rich Markdown mode), and live block shortcuts (`# `, `## `, `- `, `1. `, `> `, `[] `, #raw("```"), `---`).
+- *Markdown-only `Raw | Rich` toggle (`web/index.html`, `web/app.js`):* Visible only when the active file is `.md`/`.markdown`; hidden automatically for `.typ`, `.bib`, and other files. Preserves user preference across `.md` tabs, syncs edits directly into the shared buffer/dirty/save pipeline (`Ctrl+S`), reloads cleanly on external disk edits, and inserts Markdown images on `Ctrl+V` paste or Images-panel clicks.
+
+=== Verification
+- Verified exact Markdown `<->` HTML round-tripping across all block/inline constructs + 7 Markdown-only `Raw | Rich` UI state-transition tests (`test_markdown_rich.js`), rebuilt `dist/typlite.exe` (`10.97 s`), and verified `/markdown_editor.js` and embedded UI assets via `--web --no-open`.

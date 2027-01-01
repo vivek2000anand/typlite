@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rerun-if-changed=web/index.html");
     println!("cargo:rerun-if-changed=web/style.css");
     println!("cargo:rerun-if-changed=web/editor.js");
+    println!("cargo:rerun-if-changed=web/markdown_editor.js");
     println!("cargo:rerun-if-changed=web/app.js");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

@@ -14,6 +14,7 @@
     settings: null,
     openTabs: [], // array of relative paths
     activeFile: null,
+    mdViewMode: "raw", // "raw" | "rich" (applies only when activeFile is .md / .markdown)
     collapsedDirs: new Set(), // relative folder paths currently collapsed in Files tree
     buffers: new Map(), // relPath -> { content, savedContent, dirty, externalChanged }
     pages: [], // PageMeta[]
@@ -104,13 +105,75 @@
     return !["png", "jpg", "jpeg", "webp", "gif", "bmp", "pdf", "ico", "ttf", "otf", "woff", "woff2"].includes(ext);
   }
 
-  // ==================== Editor Instance ====================
+  function isMarkdownFile(path) {
+    const ext = fileExt(path || "");
+    return ext === "md" || ext === "markdown";
+  }
+
+  function isMarkdownRichActive() {
+    return isMarkdownFile(state.activeFile) && state.mdViewMode === "rich";
+  }
+
+  // ==================== Editor Instances ====================
   const editor = new window.TypliteEditor($("editor-mount"), {
     onChange: (newText) => handleEditorInput(newText),
     onCursor: (info) => handleCursorMove(info),
     onAutocomplete: (offset, explicit, content) => requestAutocomplete(offset, explicit, content),
     onPasteImage: (blob, mime) => handleClipboardImagePaste(blob, mime)
   });
+
+  const mdEditor = window.TypliteMarkdownEditor
+    ? new window.TypliteMarkdownEditor($("md-rich-mount"), {
+        onChange: (newMd) => handleEditorInput(newMd),
+        onPasteImage: (blob, mime) => handleClipboardImagePaste(blob, mime)
+      })
+    : null;
+
+  function syncMarkdownEditorMode(preserveScroll = false) {
+    const isMd = isMarkdownFile(state.activeFile);
+    const useRich = Boolean(mdEditor && isMd && state.mdViewMode === "rich");
+
+    $("md-mode-toggle")?.classList.toggle("hidden", !isMd);
+    $("md-mode-raw")?.classList.toggle("active", !useRich);
+    $("md-mode-rich")?.classList.toggle("active", useRich);
+    $("editor-mount")?.classList.toggle("hidden", useRich);
+    $("md-rich-mount")?.classList.toggle("hidden", !useRich);
+    $("btn-wrap")?.classList.toggle("hidden", useRich);
+    $("btn-jump-preview")?.classList.toggle("hidden", isMd);
+    $("cursor-pos")?.classList.toggle("hidden", useRich);
+
+    const hintEl = $("editor-footer-hint");
+    if (hintEl) {
+      hintEl.textContent = useRich
+        ? "Rich Markdown · Ctrl+B bold · Ctrl+I italic · Ctrl+K link · Ctrl+S save"
+        : "Ctrl+Space complete · Ctrl+J locate · Ctrl+B build PDF";
+    }
+
+    const buf = state.activeFile ? state.buffers.get(state.activeFile) : null;
+    if (useRich) {
+      if (!$("find-bar").classList.contains("hidden")) {
+        closeFindBar();
+      }
+      mdEditor.setValue(buf ? buf.content : "", state.activeFile, preserveScroll);
+    } else if (buf && state.activeFile) {
+      if (editor.getValue() !== buf.content) {
+        editor.setValue(buf.content, fileExt(state.activeFile), preserveScroll);
+      }
+    }
+  }
+
+  function setMarkdownViewMode(mode) {
+    if (!isMarkdownFile(state.activeFile)) return;
+    const next = mode === "rich" ? "rich" : "raw";
+    if (state.mdViewMode === next) return;
+    state.mdViewMode = next;
+    syncMarkdownEditorMode(false);
+    if (next === "rich" && mdEditor) {
+      mdEditor.focus();
+    } else {
+      editor.textarea.focus();
+    }
+  }
 
   // ==================== Initialization ====================
   async function init() {
@@ -239,6 +302,9 @@
           buf.externalChanged = false;
           if (state.activeFile === p) {
             editor.setValue(fresh.content, fileExt(p), true);
+            if (isMarkdownRichActive() && mdEditor) {
+              mdEditor.setValue(fresh.content, p, true);
+            }
             $("external-banner").classList.add("hidden");
           }
           toast(`Reloaded ${p} (updated on disk)`, "info", 2200);
@@ -285,6 +351,7 @@
     }
     state.activeFile = relPath;
     editor.setValue(buf.content, fileExt(relPath), false);
+    syncMarkdownEditorMode(false);
     $("external-banner").classList.toggle("hidden", !buf.externalChanged);
     $("active-file-main-tag").classList.toggle("hidden", relPath !== state.settings?.main_file);
 
@@ -292,7 +359,7 @@
     highlightActiveTreeRow();
     updateSaveButton();
     syncDiagnosticsToActiveEditor();
-    if (!$("find-bar").classList.contains("hidden")) {
+    if (!$("find-bar").classList.contains("hidden") && !isMarkdownRichActive()) {
       runSearch();
     }
   }
@@ -308,6 +375,7 @@
       } else {
         state.activeFile = null;
         editor.setValue("", "typ", false);
+        syncMarkdownEditorMode(false);
         renderEditorTabs();
       }
     } else {
@@ -802,6 +870,8 @@
           ? `<svg class="tree-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 2.5L8 6L4.5 9.5"/></svg>`
           : item.ext === "typ"
           ? "𝐓"
+          : item.ext === "md" || item.ext === "markdown"
+          ? "𝐌"
           : item.ext === "bib"
           ? "❝"
           : ["svg", "png", "jpg", "jpeg", "webp", "gif"].includes(item.ext)
@@ -996,12 +1066,24 @@
       `;
       card.querySelector('[data-act="figure"]').addEventListener("click", () => {
         const stem = img.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
-        const snippet = `\n#figure(\n  image("${img.path}", width: 85%),\n  caption: [Description of ${stem}.],\n) <fig:${stem}>\n`;
-        editor.insertAtCursor(snippet);
-        toast(`Inserted figure for ${img.path}`);
+        if (isMarkdownRichActive() && mdEditor) {
+          mdEditor.insertImage(img.path, stem);
+          toast(`Inserted image ${img.path}`);
+        } else if (isMarkdownFile(state.activeFile)) {
+          editor.insertAtCursor(`\n![${stem}](${img.path})\n`);
+          toast(`Inserted Markdown image for ${img.path}`);
+        } else {
+          const snippet = `\n#figure(\n  image("${img.path}", width: 85%),\n  caption: [Description of ${stem}.],\n) <fig:${stem}>\n`;
+          editor.insertAtCursor(snippet);
+          toast(`Inserted figure for ${img.path}`);
+        }
       });
       card.querySelector('[data-act="path"]').addEventListener("click", () => {
-        editor.insertAtCursor(`"${img.path}"`);
+        if (isMarkdownRichActive() && mdEditor) {
+          mdEditor.insertText(img.path);
+        } else {
+          editor.insertAtCursor(`"${img.path}"`);
+        }
         toast(`Inserted "${img.path}"`);
       });
       host.appendChild(card);
@@ -1042,7 +1124,13 @@
         state.project.images = res.images;
         renderFileTree(res.files);
         renderImagesGrid(res.images, true);
-        editor.insertAtCursor(`#figure(\n  image("${res.path}", width: 85%),\n  caption: [],\n)`);
+        if (isMarkdownRichActive() && mdEditor) {
+          mdEditor.insertImage(res.path, res.path.split("/").pop());
+        } else if (isMarkdownFile(state.activeFile)) {
+          editor.insertAtCursor(`![](${res.path})`);
+        } else {
+          editor.insertAtCursor(`#figure(\n  image("${res.path}", width: 85%),\n  caption: [],\n)`);
+        }
         toast(`Pasted image saved to ${res.path}`);
       } catch (e) {
         toast(`Paste image failed: ${e.message}`, "error");
@@ -1757,6 +1845,9 @@
   }
 
   function openFindBar(focusReplace) {
+    if (isMarkdownRichActive()) {
+      setMarkdownViewMode("raw");
+    }
     $("find-bar").classList.remove("hidden");
     const target = focusReplace ? $("replace-input") : $("find-input");
     target.focus();
@@ -1769,7 +1860,9 @@
     state.searchMatches = [];
     state.searchIdx = -1;
     editor.setSearchMatches([], -1);
-    editor.textarea.focus();
+    if (!isMarkdownRichActive()) {
+      editor.textarea.focus();
+    }
   }
 
   function runSearch() {
@@ -2021,6 +2114,8 @@
     });
 
     // Editor controls
+    $("md-mode-raw")?.addEventListener("click", () => setMarkdownViewMode("raw"));
+    $("md-mode-rich")?.addEventListener("click", () => setMarkdownViewMode("rich"));
     $("btn-wrap").addEventListener("click", () => {
       const next = !editor.wordWrap;
       editor.setWordWrap(next);
@@ -2046,6 +2141,9 @@
         buf.externalChanged = false;
       }
       editor.setValue(fresh.content, fileExt(p), true);
+      if (isMarkdownRichActive() && mdEditor) {
+        mdEditor.setValue(fresh.content, p, true);
+      }
       $("external-banner").classList.add("hidden");
       updateSaveButton();
       renderEditorTabs();

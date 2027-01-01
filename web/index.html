@@ -156,6 +156,10 @@
         <div class="editor-header">
           <div id="editor-tabs" class="editor-tabs"></div>
           <div class="editor-controls">
+            <div id="md-mode-toggle" class="segmented hidden" title="Switch between Raw Markdown source and Rich Text editing">
+              <button id="md-mode-raw" class="seg-btn active">Raw</button>
+              <button id="md-mode-rich" class="seg-btn">Rich</button>
+            </div>
             <button id="btn-find" class="mini-btn" title="Find & Replace (Ctrl+F)">Find</button>
             <button id="btn-wrap" class="mini-btn" title="Toggle Word Wrap">Wrap</button>
             <button id="btn-jump-preview" class="mini-btn mini-btn-accent" title="Show cursor location in PDF preview (Ctrl+J)">
@@ -193,6 +197,9 @@
         <!-- Typst Code Editor Mount -->
         <div id="editor-mount" class="editor-mount"></div>
 
+        <!-- Rich Markdown Editor Mount (only used for .md / .markdown files in Rich mode) -->
+        <div id="md-rich-mount" class="md-rich-mount hidden"></div>
+
         <!-- Editor Footer / Cursor Info -->
         <div class="editor-footer">
           <div class="editor-footer-left">
@@ -203,7 +210,7 @@
             <span id="active-file-main-tag" class="main-tag hidden">MAIN</span>
           </div>
           <div class="editor-footer-right">
-            <span class="footer-hint">Ctrl+Space complete · Ctrl+J locate · Ctrl+B build PDF</span>
+            <span id="editor-footer-hint" class="footer-hint">Ctrl+Space complete · Ctrl+J locate · Ctrl+B build PDF</span>
           </div>
         </div>
 
@@ -401,6 +408,7 @@
   <div id="toast-container" class="toast-container"></div>
 
   <script src="/editor.js"></script>
+  <script src="/markdown_editor.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
