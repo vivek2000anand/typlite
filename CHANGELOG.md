@@ -4,6 +4,18 @@ All notable changes to **Typlite** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2027-01-01
+
+### Added
+- **Cross-platform local browser mode (Linux, macOS & Windows):** Made `tao`, `wry`, `rfd`, and `png` Windows-only optional dependencies behind the `desktop` Cargo feature (`default = ["desktop"]`). On Linux and macOS, plain `cargo build --release` now builds a pure-Rust single binary with zero WebKitGTK, GTK3, Cocoa, or native GUI dependencies that starts `127.0.0.1:<port>`, opens in your local browser (Chrome / Firefox), and shuts down cleanly on `Ctrl+C`. Windows retains the native Edge WebView2 desktop window by default and also supports pure web-only builds via `cargo build --release --no-default-features`.
+- **In-browser Folder Browser modal & `/api/fs/list` endpoint:** Added a local directory browser (`GET /api/fs/list`) with `~` home-directory expansion, `.typ` folder badges, quick Home / Current / Root navigation, hidden-folder toggle, and direct path input so web mode can open existing projects and choose parent folders for new projects without native OS dialogs.
+- **Browser-native image file picker:** In web mode (`--web` or non-desktop builds), `+ Add Images` opens the browser's `<input type="file">` picker and uploads directly to `POST /api/images/upload`.
+- **Runtime capability reporting & OS-aware UI (`RuntimeCapabilities`):** Exposed `runtime: { mode, platform, native_dialogs }` on `GET /api/project` and displayed it in the Environment modal. UI copy and shortcuts automatically adapt to Windows (`Explorer`, `Ctrl`), macOS (`Finder`, `Cmd`, `open -R` reveal, `Cmd+/` comment toggle), and Linux (`File Manager`, `Ctrl`).
+- **Cross-platform CI & Rust unit tests (`.github/workflows/ci.yml`):** Added unit tests in `src/project.rs` and `src/watcher.rs` plus a GitHub Actions matrix testing Linux (`ubuntu-latest`), macOS (`macos-latest`), and Windows (`windows-latest`, desktop + web-only) with live HTTP API and Typst compile verification.
+
+### Changed
+- **Cross-platform OS helpers (`src/env_info.rs`, `src/watcher.rs`, `src/project.rs`, `src/server.rs`, `build.rs`):** Added Unix system `typst` CLI search paths (`~/.cargo/bin/typst`, `~/.local/bin/typst`, `/opt/homebrew/bin/typst`, `/usr/local/bin/typst`), preserved case-sensitive path tracking on Linux in `SelfWriteGuard` and recent-projects deduplication, returned clean HTTP `501` JSON responses if `/api/dialog/*` is called in web mode, and updated `build.rs` to copy `WebView2Loader.dll` into `deps/` only when the `desktop` feature is active.
+
 ## [0.2.1] - 2027-01-01
 
 ### Added

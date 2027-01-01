@@ -2,7 +2,7 @@
 
 = Current State <sec:state>
 
-Living status of *Typlite* (`C:\Users\vanand37\Documents\personal_projects\typlite`, built on Typst 0.15.1 + Rust + WebView2).
+Living status of *Typlite* (`C:\Users\vanand37\Documents\personal_projects\typlite`, built on Typst 0.15.1 + Rust, running as a native WebView2 desktop app on Windows and a pure Rust local browser app on macOS and Linux).
 
 == Measured Performance (17-Page ICML 2027 Paper)
 
@@ -23,6 +23,7 @@ Measured against `paper_icml2027/` (17 pages, 7 figures including CeTZ schematic
 - *Low-latency editing & preview:* Surgical per-line DOM patching, paint-only `.active-line` highlight, typing-idle live compile gate (`500 ms` default delay after typing stops, stale-compile discard, and immediate abort/pause of preview work while typing), isolated async-decoded `<img class="page-svg-img">` preview pages (1 DOM node per page instead of 4,000+ inline SVG nodes/ShadowRoots, sequential viewport-center-first pumping), CSS `contain: layout style paint` pane isolation, background-priority compiler thread with capped Rayon/Tokio pools, debounced mode-aware autocomplete with single-line caret measurement, and signature-diffed Outline/Problems/Diagnostics updates.
 - *AI-friendly external reload:* `notify` filesystem watcher reloads clean buffers automatically and surfaces a non-destructive conflict banner on dirty buffers.
 - *Project & environment inspection:* Collapsible folders in the Files sidebar (click any folder to collapse/expand with nested state preservation + Collapse/Expand All toggle), project-local `fonts/` prioritized automatically, standard local `@preview` package cache reused, read-only Git branch/commit/dirty badge, and clipboard image paste (`Ctrl+V`).
+- *Cross platform local browser mode (`v0.3.0`):* Desktop crates (`tao`, `wry`, `rfd`, `png`) live behind a Windows only `desktop` feature so Linux and macOS build a pure Rust single binary with zero GUI dependencies, opening in Chrome or Firefox with an in browser Folder Browser modal (`/api/fs/list`), `<input type="file">` image uploads, OS aware copy and shortcuts, and graceful `Ctrl+C` shutdown.
 
 == Open Backlog / Future Ideas
 

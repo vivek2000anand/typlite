@@ -1,9 +1,16 @@
 [package]
 name = "typlite"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-description = "Lightweight local Typst editor with live preview and bidirectional jump"
+description = "Lightweight local Typst editor with live preview and bidirectional jump (WebView2 desktop on Windows, local browser mode on macOS and Linux)"
 license-file = "LICENSE"
+
+[features]
+# On Windows, `desktop` enables the native Edge WebView2 window and Win32 file dialogs.
+# On Linux and macOS (or Windows with `--no-default-features`), Typlite builds as a
+# pure-Rust single binary with zero GUI/WebView dependencies and opens in your local browser.
+default = ["desktop"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:png"]
 
 [dependencies]
 # Core Typst compiler & tooling (in-process compilation, SVG preview, PDF export, bidirectional jump)
@@ -14,14 +21,9 @@ typst-layout = "0.15"
 typst-pdf = "0.15"
 typst-svg = "0.15"
 
-# Native lightweight desktop window (WebView2 on Windows) + native file dialogs
-tao = "0.34"
-wry = "0.53"
-rfd = "0.15"
-
 # Local loopback HTTP + WebSocket server for editor <-> Rust bridge
 axum = { version = "0.8", features = ["ws", "multipart"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal"] }
 futures-util = "0.3"
 
 # File watching, serialization, utilities
@@ -34,7 +36,13 @@ open = "5"
 mime_guess = "2"
 comemo = "0.5"
 ecow = "0.2"
-png = "0.17"
+
+# Native lightweight desktop window (WebView2) + Win32 file dialogs on Windows only
+[target.'cfg(windows)'.dependencies]
+tao = { version = "0.34", optional = true }
+wry = { version = "0.53", optional = true }
+rfd = { version = "0.15", optional = true }
+png = { version = "0.17", optional = true }
 
 [profile.release]
 opt-level = 3

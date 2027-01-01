@@ -24,11 +24,13 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
+    let has_desktop = env::var_os("CARGO_FEATURE_DESKTOP").is_some();
+
     if target_os == "windows" && target_arch == "x86_64" {
         if let Err(err) = embed_windows_icon() {
             println!("cargo:warning=Could not embed Windows icon resource: {err}");
         }
-        if target_env == "gnu" {
+        if target_env == "gnu" && has_desktop {
             copy_webview2_loader_dll();
         }
     }
@@ -275,6 +277,10 @@ fn copy_webview2_loader_dll() {
             if candidate.is_file() {
                 let dest = profile_dir.join("WebView2Loader.dll");
                 let _ = fs::copy(&candidate, &dest);
+                let deps_dir = profile_dir.join("deps");
+                if deps_dir.is_dir() {
+                    let _ = fs::copy(&candidate, deps_dir.join("WebView2Loader.dll"));
+                }
                 break;
             }
         }

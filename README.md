@@ -5,7 +5,7 @@
 <h1 align="center">Typlite</h1>
 
 <p align="center">
-  A lightweight, self-contained local <a href="https://typst.app">Typst</a> editor written in Rust — built for writing academic papers (ICML / NeurIPS / ICLR templates) with live preview, bidirectional source↔preview jump, inline compiler diagnostics, and zero Node/Electron bloat.
+  A lightweight, self-contained local <a href="https://typst.app">Typst</a> editor written in Rust — built for writing academic papers (ICML / NeurIPS / ICLR templates) with live preview, bidirectional source↔preview jump, inline compiler diagnostics, and zero Node/Electron bloat. Runs as a native Edge WebView2 desktop app on Windows and as a pure-Rust local browser app (Chrome / Firefox) on macOS and Linux.
 </p>
 
 ---
@@ -42,24 +42,34 @@
 
 ## Quick Start
 
-### Prerequisites (Windows)
-- **Rust 1.92+** (`rustup`, works with either `x86_64-pc-windows-msvc` or stock `x86_64-pc-windows-gnu` — no Node.js, npm, or external MinGW C toolchain required).
-- **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 10/11).
+### Prerequisites
+- **Rust 1.92+** (`rustup`, no Node.js or npm required).
+- **Windows (native desktop window):** Works with `x86_64-pc-windows-msvc` or stock `x86_64-pc-windows-gnu` (no external MinGW C toolchain required) and Microsoft Edge WebView2 Runtime (pre-installed on Windows 10/11).
+- **Linux & macOS (local browser mode):** Pure-Rust build with **zero** WebKitGTK, GTK3, or Cocoa dependencies — just Rust and Chrome or Firefox.
 
 ### Build
 
+**Windows (native desktop window):**
 ```powershell
 # Builds an optimized release binary + packages it into .\dist\
 .\build-release.ps1
 ```
 
-Or on `x86_64-pc-windows-msvc`, plain Cargo works directly:
+Or plain Cargo (`x86_64-pc-windows-msvc`):
 ```powershell
+cargo build --release
+# Optional pure web-only binary on Windows (no WebView2/tao/wry/rfd):
+cargo build --release --no-default-features
+```
+
+**Linux & macOS (local browser mode):**
+```bash
 cargo build --release
 ```
 
 ### Run
 
+**Windows:**
 ```powershell
 # Launch the desktop window (opens last project, or scaffolds an ICML starter paper on first run)
 .\dist\typlite.exe
@@ -67,18 +77,29 @@ cargo build --release
 # Open a specific paper folder or .typ entry file
 .\dist\typlite.exe C:\path\to\my-icml-paper
 
-# Optional browser mode (handy for DevTools while customizing the UI)
+# Local browser mode (uses the same in-browser folder & file pickers as Linux/macOS)
 .\dist\typlite.exe --web --port 4173
+```
+
+**Linux & macOS:**
+```bash
+# Starts a local loopback server (127.0.0.1) and opens Typlite in your default browser (Chrome/Firefox recommended)
+./target/release/typlite ~/papers/my-icml-paper
+
+# Bind a fixed port or print the URL without auto-opening a browser tab
+./target/release/typlite --port 4173 --no-open ~/papers/my-icml-paper
 ```
 
 ---
 
 ## Keyboard Shortcuts
 
+*(Use `Cmd` instead of `Ctrl` on macOS, except `Ctrl+Space` for autocomplete.)*
+
 | Shortcut | Action |
 |---|---|
 | `Ctrl+S` | Save current file |
-| `Ctrl+B` | Build PDF to disk |
+| `Ctrl+B` | Build PDF to disk (or Bold in Rich Markdown mode) |
 | `Ctrl+J` | Locate editor cursor in preview |
 | `Ctrl+F` / `Ctrl+H` | Find / Find & Replace |
 | `Ctrl+Space` | Trigger Typst autocomplete |
@@ -119,9 +140,10 @@ Typlite is intentionally flat, small, and Node-free so it is easy to hack on and
 
 ```text
 typlite/
-├── Cargo.toml                 # Dependencies & fast release profile
+├── Cargo.toml                 # Dependencies, Windows-only `desktop` feature & fast release profile
 ├── CHANGELOG.md               # Versioned release notes
 ├── AGENTS.md                  # Build workflow & responsiveness invariants for coding agents
+├── .github/workflows/ci.yml   # Cross-platform CI (Linux, macOS, Windows desktop + web-only)
 ├── build.rs                   # Pure-Rust Windows .ico -> COFF .rsrc embedder + WebView2Loader copy
 ├── build-release.ps1          # One-command Windows release packager -> ./dist/
 ├── assets/                    # App icon (SVG, PNG, multi-resolution ICO)
@@ -152,7 +174,7 @@ All UI features communicate with the Rust backend over a local loopback `axum` s
 - `POST /api/buffer`, `POST /api/compile`, `POST /api/build`, `GET /api/pdf`, `GET /api/page/{index}`
 - `GET /api/asset/{*path}`, `POST /api/images/upload`, `POST /api/images/paste`
 - `POST /api/jump/to-preview`, `POST /api/jump/to-source`, `POST /api/complete`
-- `GET /api/env`, `GET/PUT /api/settings`, `POST /api/reveal`, `WS /ws`
+- `GET /api/env`, `GET/PUT /api/settings`, `GET /api/fs/list`, `POST /api/reveal`, `WS /ws`
 
 ---
 

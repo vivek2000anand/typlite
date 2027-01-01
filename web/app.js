@@ -12,6 +12,14 @@
   const state = {
     project: null,
     settings: null,
+    runtime: { mode: "desktop", platform: "windows", native_dialogs: true },
+    folderBrowser: {
+      current: "",
+      parent: null,
+      home: null,
+      projectRoot: "",
+      onSelect: null,
+    },
     openTabs: [], // array of relative paths
     activeFile: null,
     mdViewMode: "raw", // "raw" | "rich" (applies only when activeFile is .md / .markdown)
@@ -129,6 +137,82 @@
       })
     : null;
 
+  function modKeyLabel() {
+    return state.runtime?.platform === "macos" ? "Cmd" : "Ctrl";
+  }
+
+  function fileManagerLabel() {
+    const p = state.runtime?.platform;
+    if (p === "macos") return "Finder";
+    if (p === "linux") return "File Manager";
+    return "Explorer";
+  }
+
+  function parentDirectoryOf(fullPath) {
+    const raw = String(fullPath || "").trim().replace(/[\\/]+$/, "");
+    if (!raw) return "";
+    const sepIdx = Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\"));
+    if (sepIdx <= 0) return raw.startsWith("/") ? "/" : raw;
+    // Preserve Windows drive root like C:\
+    if (sepIdx === 2 && raw[1] === ":") return raw.slice(0, 3);
+    return raw.slice(0, sepIdx);
+  }
+
+  function joinOsPath(parent, child) {
+    const cleanParent = String(parent || "").trim();
+    const cleanChild = String(child || "").trim().replace(/^[\\/]+/, "");
+    if (!cleanParent) return cleanChild;
+    const sep = cleanParent.includes("\\") ? "\\" : "/";
+    const trimmed = cleanParent.replace(/[\\/]+$/, "");
+    return `${trimmed}${sep}${cleanChild}`;
+  }
+
+  function applyRuntimeCapabilitiesToUi(runtime) {
+    const rt = runtime || { mode: "desktop", platform: "windows", native_dialogs: true };
+    state.runtime = rt;
+    const mod = modKeyLabel();
+    const fm = fileManagerLabel();
+    const isWin = rt.platform === "windows";
+    const useNative = Boolean(rt.native_dialogs);
+
+    if ($("menu-reveal-project")) $("menu-reveal-project").textContent = `Reveal Folder in ${fm}`;
+    if ($("menu-reveal-pdf")) $("menu-reveal-pdf").textContent = `Reveal Built PDF in ${fm}`;
+    if ($("btn-reveal-images")) $("btn-reveal-images").title = `Open images/ folder in ${fm}`;
+    if ($("image-dropzone")) {
+      $("image-dropzone").textContent = `Drop SVG / PNG / JPEG here, or paste screenshots (${mod}+V) in the editor`;
+    }
+    if ($("btn-toggle-sidebar")) $("btn-toggle-sidebar").title = `Toggle Sidebar (${mod}+\\)`;
+    if ($("btn-save")) $("btn-save").title = `Save Current File (${mod}+S)`;
+    if ($("btn-build")) $("btn-build").title = `Compile & Write PDF (${mod}+B)`;
+    if ($("btn-find")) $("btn-find").title = `Find & Replace (${mod}+F)`;
+    if ($("btn-jump-preview")) $("btn-jump-preview").title = `Show cursor location in PDF preview (${mod}+J)`;
+    if ($("btn-zoom-out")) $("btn-zoom-out").title = `Zoom out (${mod}+-)`;
+    if ($("btn-zoom-in")) $("btn-zoom-in").title = `Zoom in (${mod}++)`;
+
+    if ($("set-cli-path")) {
+      $("set-cli-path").placeholder = isWin ? "Auto-detect typst.exe" : "Auto-detect typst";
+    }
+    if ($("set-custom-fonts")) {
+      $("set-custom-fonts").placeholder = isWin
+        ? "fonts\nC:\\Users\\you\\my-fonts"
+        : "fonts\n/Users/you/my-fonts";
+    }
+
+    if ($("new-proj-parent-row")) {
+      $("new-proj-parent-row").classList.toggle("hidden", useNative);
+    }
+    if ($("new-proj-subtitle")) {
+      $("new-proj-subtitle").textContent = useNative
+        ? "Choose a template, then pick where to create the folder"
+        : "Choose a template and parent folder for your new Typst project";
+    }
+    if ($("btn-create-project-confirm")) {
+      $("btn-create-project-confirm").textContent = useNative
+        ? "Choose Folder & Create…"
+        : "Create Project";
+    }
+  }
+
   function syncMarkdownEditorMode(preserveScroll = false) {
     const isMd = isMarkdownFile(state.activeFile);
     const useRich = Boolean(mdEditor && isMd && state.mdViewMode === "rich");
@@ -144,9 +228,10 @@
 
     const hintEl = $("editor-footer-hint");
     if (hintEl) {
+      const mod = modKeyLabel();
       hintEl.textContent = useRich
-        ? "Rich Markdown · Ctrl+B bold · Ctrl+I italic · Ctrl+K link · Ctrl+S save"
-        : "Ctrl+Space complete · Ctrl+J locate · Ctrl+B build PDF";
+        ? `Rich Markdown · ${mod}+B bold · ${mod}+I italic · ${mod}+K link · ${mod}+S save`
+        : `Ctrl+Space complete · ${mod}+J locate · ${mod}+B build PDF`;
     }
 
     const buf = state.activeFile ? state.buffers.get(state.activeFile) : null;
@@ -225,6 +310,7 @@
     }
     $("pages-container").innerHTML = "";
 
+    applyRuntimeCapabilitiesToUi(project.runtime);
     applySettingsToUi(state.settings);
     $("project-name").textContent = project.name;
     document.title = `Typlite — ${project.name}`;
@@ -1601,6 +1687,13 @@
           <div class="info-card-value">${escapeHtml(gitValue)}</div>
           <div class="info-card-sub">${escapeHtml(gitSub)}</div>
         </div>
+        <div class="info-card">
+          <div class="info-card-label">Runtime Mode</div>
+          <div class="info-card-value">${state.runtime.mode === "desktop" ? "Native Desktop" : "Local Browser"}</div>
+          <div class="info-card-sub">${escapeHtml(
+            `${state.runtime.platform} · ${state.runtime.native_dialogs ? "native OS dialogs" : "in-browser folder & file pickers"}`
+          )}</div>
+        </div>
       </div>
 
       <div class="section-heading">Imported by This Project (${(env.project_packages || []).length})</div>
@@ -1765,7 +1858,8 @@
         body: JSON.stringify(next)
       });
       state.settings = res.settings;
-      applySettingsToUi(state.settings);
+      applyRuntimeCapabilitiesToUi(project.runtime);
+    applySettingsToUi(state.settings);
       if (res.compile) applyCompileResult(res.compile);
       renderFileTree(state.project.files);
       $("active-file-main-tag").classList.toggle("hidden", state.activeFile !== state.settings.main_file);
@@ -1965,8 +2059,127 @@
     document.addEventListener("click", () => closeAllDropdowns());
 
     // Project menu actions
+    async function loadFolderBrowserPath(targetPath) {
+      const errEl = $("fb-error");
+      const listEl = $("fb-list");
+      errEl.classList.add("hidden");
+      errEl.textContent = "";
+      listEl.innerHTML = `<div class="fb-empty">Loading folders…</div>`;
+
+      const showHidden = Boolean($("fb-show-hidden")?.checked);
+      const qs = new URLSearchParams();
+      if (targetPath && targetPath.trim()) qs.set("path", targetPath.trim());
+      if (showHidden) qs.set("show_hidden", "true");
+
+      try {
+        const res = await api(`/api/fs/list?${qs.toString()}`);
+        state.folderBrowser.current = res.current;
+        state.folderBrowser.parent = res.parent || null;
+        state.folderBrowser.home = res.home || null;
+        state.folderBrowser.projectRoot = res.project_root || "";
+
+        $("fb-path-input").value = res.current;
+        $("fb-selected-path").textContent = res.current;
+        $("fb-up").disabled = !res.parent;
+
+        const rootsHost = $("fb-roots");
+        rootsHost.innerHTML = "";
+        for (const rootPath of res.roots || []) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "mini-btn";
+          btn.textContent = rootPath;
+          btn.addEventListener("click", () => loadFolderBrowserPath(rootPath));
+          rootsHost.appendChild(btn);
+        }
+
+        listEl.innerHTML = "";
+        if (!res.dirs || !res.dirs.length) {
+          listEl.innerHTML = `<div class="fb-empty">No subfolders here. Click "${escapeHtml($("fb-select-btn").textContent)}" to use this folder.</div>`;
+          return;
+        }
+
+        for (const d of res.dirs) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "fb-row";
+          row.title = d.path;
+          row.innerHTML = `
+            <span class="fb-row-name">📁 <span>${escapeHtml(d.name)}</span></span>
+            ${d.has_typ ? `<span class="fb-typ-badge">.typ</span>` : ""}
+          `;
+          row.addEventListener("click", () => loadFolderBrowserPath(d.path));
+          listEl.appendChild(row);
+        }
+      } catch (e) {
+        errEl.textContent = e.message;
+        errEl.classList.remove("hidden");
+        listEl.innerHTML = `<div class="fb-empty">Enter an existing local folder path above and press Enter.</div>`;
+      }
+    }
+
+    function openFolderBrowser({ title, subtitle, selectLabel, startPath, onSelect }) {
+      $("fb-title").textContent = title || "Open Project Folder";
+      $("fb-subtitle").innerHTML =
+        subtitle || "Click a subfolder to navigate, or paste a local path (<code>~</code> supported)";
+      $("fb-select-btn").textContent = selectLabel || "Open This Folder";
+      state.folderBrowser.onSelect = onSelect;
+      openModal("modal-folder-browser");
+      loadFolderBrowserPath(startPath || "");
+    }
+
+    $("fb-go").addEventListener("click", () => loadFolderBrowserPath($("fb-path-input").value));
+    $("fb-path-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        loadFolderBrowserPath($("fb-path-input").value);
+      }
+    });
+    $("fb-up").addEventListener("click", () => {
+      if (state.folderBrowser.parent) loadFolderBrowserPath(state.folderBrowser.parent);
+    });
+    $("fb-home").addEventListener("click", () => {
+      loadFolderBrowserPath(state.folderBrowser.home || "~");
+    });
+    $("fb-current").addEventListener("click", () => {
+      loadFolderBrowserPath(state.folderBrowser.projectRoot || state.project?.root || "");
+    });
+    $("fb-show-hidden").addEventListener("change", () => {
+      loadFolderBrowserPath(state.folderBrowser.current || $("fb-path-input").value);
+    });
+    $("fb-select-btn").addEventListener("click", async () => {
+      const chosen = ($("fb-path-input").value || state.folderBrowser.current || "").trim();
+      if (!chosen) return;
+      const cb = state.folderBrowser.onSelect;
+      if (cb) await cb(chosen);
+    });
+
     $("menu-open-folder").addEventListener("click", async () => {
       closeAllDropdowns();
+      if (!state.runtime.native_dialogs) {
+        openFolderBrowser({
+          title: "Open Project Folder",
+          selectLabel: "Open This Folder",
+          startPath: parentDirectoryOf(state.project?.root || ""),
+          onSelect: async (chosenPath) => {
+            try {
+              const res = await api("/api/project/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ path: chosenPath })
+              });
+              closeModal("modal-folder-browser");
+              await loadProjectData(res.project, res.compile);
+              refreshEnvSummary();
+              toast(`Opened ${res.project.name}`);
+            } catch (e) {
+              $("fb-error").textContent = e.message;
+              $("fb-error").classList.remove("hidden");
+            }
+          }
+        });
+        return;
+      }
       try {
         const res = await api("/api/dialog/open-folder", { method: "POST" });
         if (!res.cancelled && res.project) {
@@ -1979,7 +2192,22 @@
     });
     $("menu-new-project").addEventListener("click", () => {
       closeAllDropdowns();
+      if (!state.runtime.native_dialogs && $("new-proj-parent")) {
+        $("new-proj-parent").value = parentDirectoryOf(state.project?.root || "");
+      }
       openModal("modal-new-project");
+    });
+    $("btn-new-proj-browse")?.addEventListener("click", () => {
+      openFolderBrowser({
+        title: "Choose Parent Folder",
+        subtitle: "Pick the parent directory where your new Typst project folder will be created",
+        selectLabel: "Use This Folder",
+        startPath: $("new-proj-parent").value.trim() || parentDirectoryOf(state.project?.root || ""),
+        onSelect: (chosenPath) => {
+          $("new-proj-parent").value = chosenPath;
+          closeModal("modal-folder-browser");
+        }
+      });
     });
     $("menu-reveal-project").addEventListener("click", () => {
       closeAllDropdowns();
@@ -2000,6 +2228,28 @@
       const tpl = document.querySelector('input[name="new-proj-tpl"]:checked')?.value || "icml";
       if (!name) {
         toast("Please enter a project folder name", "warn");
+        return;
+      }
+      if (!state.runtime.native_dialogs) {
+        const parent = ($("new-proj-parent")?.value || "").trim();
+        if (!parent) {
+          toast("Please enter or browse to a parent folder", "warn");
+          return;
+        }
+        try {
+          const fullPath = joinOsPath(parent, name);
+          const res = await api("/api/project/create", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: fullPath, template: tpl })
+          });
+          closeModal("modal-new-project");
+          await loadProjectData(res.project, res.compile);
+          refreshEnvSummary();
+          toast(`Created ${tpl.toUpperCase()} project "${name}"`);
+        } catch (e) {
+          toast(`Create project failed: ${e.message}`, "error");
+        }
         return;
       }
       try {
@@ -2049,7 +2299,8 @@
       if (!state.settings) return;
       const nextTheme = state.settings.theme === "dark" ? "light" : "dark";
       state.settings.theme = nextTheme;
-      applySettingsToUi(state.settings);
+      applyRuntimeCapabilitiesToUi(project.runtime);
+    applySettingsToUi(state.settings);
       await api("/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -2083,6 +2334,14 @@
     });
 
     $("btn-add-images").addEventListener("click", async () => {
+      if (!state.runtime.native_dialogs) {
+        const input = $("image-file-input");
+        if (input) {
+          input.value = "";
+          input.click();
+        }
+        return;
+      }
       try {
         const res = await api("/api/dialog/add-images", { method: "POST" });
         if (!res.cancelled) {
@@ -2094,6 +2353,12 @@
         }
       } catch (e) {
         toast(`Add images failed: ${e.message}`, "error");
+      }
+    });
+    $("image-file-input")?.addEventListener("change", (e) => {
+      const files = e.target?.files;
+      if (files && files.length) {
+        uploadImageFiles(files);
       }
     });
     $("btn-reveal-images").addEventListener("click", () => revealTarget("images"));
@@ -2262,6 +2527,13 @@
 
   function bindKeyboardShortcuts() {
     window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const openModals = Array.from(document.querySelectorAll(".modal-backdrop:not(.hidden)"));
+        if (openModals.length) {
+          openModals[openModals.length - 1].classList.add("hidden");
+          return;
+        }
+      }
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const k = e.key.toLowerCase();

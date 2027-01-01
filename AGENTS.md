@@ -1,6 +1,6 @@
 # AGENTS.md — Typlite
 
-Lightweight, zero-Node, single-binary local Typst editor written in Rust (`typst` 0.15.1 + `axum` + `tao`/`wry` WebView2). Read `notes/state.typ`, `notes/architecture.typ`, and `notes/decisions.typ` before making structural changes.
+Lightweight, zero-Node, single-binary local Typst editor written in Rust (`typst` 0.15.1 + `axum`, with native `tao`/`wry` WebView2 desktop on Windows and pure-Rust local browser mode on macOS and Linux). Read `notes/state.typ`, `notes/architecture.typ`, and `notes/decisions.typ` before making structural changes.
 
 ## Build & Verify
 

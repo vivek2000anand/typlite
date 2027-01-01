@@ -99,11 +99,140 @@ pub fn record_recent_project(project_root: &Path) -> AppConfig {
     let mut cfg = load_app_config();
     let norm = project_root.to_string_lossy().to_string();
     cfg.last_project = Some(norm.clone());
+    #[cfg(any(windows, target_os = "macos"))]
     cfg.recent_projects.retain(|p| !p.eq_ignore_ascii_case(&norm));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    cfg.recent_projects.retain(|p| p != &norm);
     cfg.recent_projects.insert(0, norm);
     cfg.recent_projects.truncate(10);
     save_app_config(&cfg);
     cfg
+}
+
+/// Expand leading `~` or `~/` / `~\` against the user's home directory, and strip
+/// Windows extended-length `\\?\` prefix if present so paths remain readable in the UI.
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let expanded = if trimmed == "~" {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        match dirs::home_dir() {
+            Some(home) => home.join(rest),
+            None => PathBuf::from(trimmed),
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+    clean_display_path(expanded)
+}
+
+pub fn clean_display_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirListingEntry {
+    pub name: String,
+    pub path: String,
+    pub has_typ: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirListing {
+    pub current: String,
+    pub parent: Option<String>,
+    pub home: Option<String>,
+    pub project_root: String,
+    pub roots: Vec<String>,
+    pub dirs: Vec<DirListingEntry>,
+}
+
+/// List immediate subdirectories of `dir` for the in-browser folder picker.
+pub fn list_subdirectories(
+    dir: &Path,
+    project_root: &Path,
+    show_hidden: bool,
+) -> Result<DirListing, String> {
+    if !dir.is_dir() {
+        return Err(format!("Folder does not exist: {}", dir.display()));
+    }
+    let resolved = clean_display_path(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let read = fs::read_dir(&resolved)
+        .map_err(|e| format!("Cannot read {}: {e}", resolved.display()))?;
+
+    let mut dirs = Vec::new();
+    for entry in read.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        let is_dir = ft.is_dir() || (ft.is_symlink() && path.is_dir());
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let has_typ = dir_has_typ_file(&path);
+        dirs.push(DirListingEntry {
+            name,
+            path: clean_display_path(path).to_string_lossy().to_string(),
+            has_typ,
+        });
+    }
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let parent = resolved
+        .parent()
+        .map(|p| clean_display_path(p.to_path_buf()).to_string_lossy().to_string())
+        .filter(|p| !p.is_empty());
+
+    let home = dirs::home_dir().map(|h| clean_display_path(h).to_string_lossy().to_string());
+    let roots = filesystem_roots();
+
+    Ok(DirListing {
+        current: resolved.to_string_lossy().to_string(),
+        parent,
+        home,
+        project_root: clean_display_path(project_root.to_path_buf())
+            .to_string_lossy()
+            .to_string(),
+        roots,
+        dirs,
+    })
+}
+
+fn dir_has_typ_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(64) {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("typ")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn filesystem_roots() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        ('A'..='Z')
+            .map(|c| format!("{c}:\\"))
+            .filter(|root| Path::new(root).is_dir())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_string()]
+    }
 }
 
 pub fn load_project_settings(root: &Path) -> ProjectSettings {
@@ -636,3 +765,93 @@ const TEMPLATE_ARCH_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" view
   <text x="519" y="99" font-family="sans-serif" font-size="11" font-weight="700" fill="#0F172A" text-anchor="middle">Out</text>
 </svg>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typlite_test_{label}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn normalize_rel_path_blocks_traversal_and_normalizes_slashes() {
+        assert_eq!(normalize_rel_path("sections\\method.typ").as_deref(), Some("sections/method.typ"));
+        assert_eq!(normalize_rel_path("./main.typ").as_deref(), Some("main.typ"));
+        assert_eq!(normalize_rel_path("../secret.txt"), None);
+        assert_eq!(normalize_rel_path("a/../../escape"), None);
+        assert_eq!(normalize_rel_path(""), None);
+    }
+
+    #[test]
+    fn expand_user_path_handles_tilde() {
+        let home = dirs::home_dir().expect("home dir available");
+        assert_eq!(expand_user_path("~"), clean_display_path(home.clone()));
+        assert_eq!(
+            expand_user_path("~/papers/icml"),
+            clean_display_path(home.join("papers/icml"))
+        );
+    }
+
+    #[test]
+    fn list_subdirectories_sorts_filters_hidden_and_flags_typ_dirs() {
+        let root = unique_temp_dir("fs_list");
+        let z_dir = root.join("zeta_paper");
+        let a_dir = root.join("alpha_notes");
+        let hidden = root.join(".hidden_dir");
+        fs::create_dir_all(&z_dir).unwrap();
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(z_dir.join("main.typ"), "= Hello").unwrap();
+        fs::write(root.join("plain_file.txt"), "not a dir").unwrap();
+
+        let visible = list_subdirectories(&root, &z_dir, false).expect("list visible");
+        let names: Vec<&str> = visible.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha_notes", "zeta_paper"]);
+        assert!(!visible.dirs[0].has_typ);
+        assert!(visible.dirs[1].has_typ);
+        assert!(!visible.roots.is_empty());
+
+        let with_hidden = list_subdirectories(&root, &z_dir, true).expect("list with hidden");
+        assert!(with_hidden.dirs.iter().any(|d| d.name == ".hidden_dir"));
+
+        let missing = list_subdirectories(&root.join("does_not_exist"), &z_dir, false);
+        assert!(missing.is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_settings_120ms_migrates_to_500ms_but_custom_value_preserved() {
+        let legacy_dir = unique_temp_dir("legacy_cfg");
+        fs::write(legacy_dir.join("main.typ"), "= Paper").unwrap();
+        fs::write(
+            legacy_dir.join(SETTINGS_FILENAME),
+            r#"{"main_file":"main.typ","live_debounce_ms":120}"#,
+        )
+        .unwrap();
+        let migrated = load_project_settings(&legacy_dir);
+        assert_eq!(migrated.live_debounce_ms, DEFAULT_LIVE_DEBOUNCE_MS);
+        assert_eq!(migrated.settings_version, CURRENT_SETTINGS_VERSION);
+
+        let custom_dir = unique_temp_dir("custom_cfg");
+        fs::write(custom_dir.join("main.typ"), "= Paper").unwrap();
+        fs::write(
+            custom_dir.join(SETTINGS_FILENAME),
+            r#"{"main_file":"main.typ","live_debounce_ms":250}"#,
+        )
+        .unwrap();
+        let preserved = load_project_settings(&custom_dir);
+        assert_eq!(preserved.live_debounce_ms, 250);
+
+        let _ = fs::remove_dir_all(&legacy_dir);
+        let _ = fs::remove_dir_all(&custom_dir);
+    }
+}

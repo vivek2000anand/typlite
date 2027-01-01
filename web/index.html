@@ -136,6 +136,7 @@
           <div class="panel-actions">
             <button id="btn-add-images" class="mini-btn mini-btn-accent" title="Copy SVG/PNG/JPEG into images/">+ Add Images</button>
             <button id="btn-reveal-images" class="mini-btn" title="Open images/ folder in Explorer">Folder</button>
+            <input id="image-file-input" type="file" class="hidden" accept=".svg,.png,.jpg,.jpeg,.webp,.gif,.bmp,image/*" multiple />
           </div>
           <div id="image-dropzone" class="image-dropzone">
             Drop SVG / PNG / JPEG here, or paste screenshots (`Ctrl+V`) in the editor
@@ -375,15 +376,22 @@
       <div class="modal-header">
         <div>
           <h2>New Typst Paper</h2>
-          <p class="modal-subtitle">Choose a template, then pick where to create the folder</p>
+          <p id="new-proj-subtitle" class="modal-subtitle">Choose a template, then pick where to create the folder</p>
         </div>
         <button class="icon-btn modal-close" data-close="modal-new-project">✕</button>
       </div>
       <div class="modal-body">
         <label class="form-field">
           <span>Project Folder Name</span>
-          <input id="new-proj-name" type="text" value="icml-paper-2026" />
+          <input id="new-proj-name" type="text" value="icml-paper-2027" />
         </label>
+        <div id="new-proj-parent-row" class="form-field hidden" style="margin-top: 10px">
+          <span>Parent Folder <small>(supports <code>~</code>)</small></span>
+          <div class="parent-path-row">
+            <input id="new-proj-parent" type="text" placeholder="/path/to/papers" />
+            <button type="button" id="btn-new-proj-browse" class="btn btn-subtle">Browse…</button>
+          </div>
+        </div>
         <div class="template-cards">
           <label class="template-card active">
             <input type="radio" name="new-proj-tpl" value="icml" checked />
@@ -400,6 +408,46 @@
       <div class="modal-footer">
         <button class="btn btn-subtle modal-close" data-close="modal-new-project">Cancel</button>
         <button id="btn-create-project-confirm" class="btn btn-primary">Choose Folder &amp; Create…</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Folder Browser Modal (used in local browser/web mode where native OS dialogs are disabled) -->
+  <div id="modal-folder-browser" class="modal-backdrop hidden">
+    <div class="modal modal-fb">
+      <div class="modal-header">
+        <div>
+          <h2 id="fb-title">Open Project Folder</h2>
+          <p id="fb-subtitle" class="modal-subtitle">Click a subfolder to navigate, or paste a local path (<code>~</code> supported)</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="modal-folder-browser">✕</button>
+      </div>
+      <div class="modal-body fb-body">
+        <div class="fb-path-row">
+          <input id="fb-path-input" type="text" spellcheck="false" autocomplete="off" placeholder="Enter local folder path…" />
+          <button type="button" id="fb-go" class="btn btn-subtle">Go</button>
+          <button type="button" id="fb-up" class="btn btn-subtle" title="Parent folder">↑ Up</button>
+        </div>
+        <div class="fb-quick-bar">
+          <div class="fb-quick-chips">
+            <button type="button" id="fb-home" class="mini-btn">Home</button>
+            <button type="button" id="fb-current" class="mini-btn">Current Project</button>
+            <span id="fb-roots" class="fb-roots"></span>
+          </div>
+          <label class="fb-hidden-toggle">
+            <input type="checkbox" id="fb-show-hidden" />
+            <span>Show hidden</span>
+          </label>
+        </div>
+        <div id="fb-error" class="fb-error hidden"></div>
+        <div id="fb-list" class="fb-list" role="listbox" aria-label="Subfolders"></div>
+      </div>
+      <div class="modal-footer fb-footer">
+        <code id="fb-selected-path" class="fb-footer-path"></code>
+        <div class="fb-footer-actions">
+          <button type="button" class="btn btn-subtle modal-close" data-close="modal-folder-browser">Cancel</button>
+          <button type="button" id="fb-select-btn" class="btn btn-primary">Open This Folder</button>
+        </div>
       </div>
     </div>
   </div>

@@ -1,0 +1,143 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  unix-web:
+    name: ${{ matrix.name }} (Web Mode)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            expected_platform: linux
+          - name: macOS
+            os: macos-latest
+            expected_platform: macos
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests (zero GUI dependencies)
+        run: cargo test --locked
+
+      - name: Build release binary (pure-Rust local web edition)
+        run: cargo build --release --locked
+
+      - name: Headless API & Typst compile smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/typlite --no-open --port 4188 ./notes &
+          PID=$!
+          trap 'kill -INT "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4188/ >/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+
+          curl -sf http://127.0.0.1:4188/ | grep -q 'modal-folder-browser'
+          curl -sf http://127.0.0.1:4188/markdown_editor.js | grep -q 'TypliteMarkdownEditor'
+
+          PROJ=$(curl -sf http://127.0.0.1:4188/api/project)
+          echo "$PROJ" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          rt = d['project']['runtime']
+          assert rt['mode'] == 'web', rt
+          assert rt['platform'] == '${{ matrix.expected_platform }}', rt
+          assert rt['native_dialogs'] is False, rt
+          print('runtime ok:', rt)
+          "
+
+          FS_LIST=$(curl -sf 'http://127.0.0.1:4188/api/fs/list')
+          echo "$FS_LIST" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d['current'] and len(d['roots']) >= 1, d
+          print('fs/list ok, dirs:', len(d['dirs']))
+          "
+
+          DIALOG_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4188/api/dialog/open-folder)
+          test "$DIALOG_CODE" = "501"
+
+          COMP=$(curl -sf -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:4188/api/compile)
+          echo "$COMP" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d['ok'] is True, d
+          assert d['page_count'] > 0, d
+          assert len(d['diagnostics']) == 0, d['diagnostics']
+          print('compile ok:', d['page_count'], 'pages in', d['duration_ms'], 'ms')
+          "
+
+          curl -sf http://127.0.0.1:4188/api/page/0 | grep -q '<svg'
+          echo "All ${{ matrix.name }} smoke checks passed!"
+
+  windows:
+    name: Windows (Desktop + Web-Only)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests (default desktop feature)
+        run: cargo test --locked
+
+      - name: Run unit tests (web-only, --no-default-features)
+        run: cargo test --no-default-features --locked
+
+      - name: Build Windows desktop release binary
+        run: cargo build --release --locked
+
+      - name: Build Windows web-only release binary
+        run: cargo build --release --no-default-features --locked
+
+      - name: Headless API & Typst compile smoke test (web-only binary)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $p = Start-Process -FilePath .\target\release\typlite.exe -ArgumentList '--no-open','--port','4188','.\notes' -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              try {
+                $null = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:4188/ -TimeoutSec 2
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Milliseconds 250
+              }
+            }
+            if (-not $ready) { throw "Server failed to start within 10s" }
+            $proj = Invoke-RestMethod http://127.0.0.1:4188/api/project
+            if ($proj.project.runtime.mode -ne 'web') { throw "Expected web mode" }
+            if ($proj.project.runtime.platform -ne 'windows') { throw "Expected windows platform" }
+            if ($proj.project.runtime.native_dialogs -ne $false) { throw "Expected native_dialogs=false" }
+
+            $fs = Invoke-RestMethod http://127.0.0.1:4188/api/fs/list
+            if (-not $fs.current -or $fs.roots.Count -lt 1) { throw "Invalid /api/fs/list response" }
+
+            $comp = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:4188/api/compile -ContentType 'application/json' -Body '{}'
+            if (-not $comp.ok -or $comp.page_count -lt 1 -or $comp.diagnostics.Count -ne 0) {
+              throw "notes compile failed"
+            }
+
+            $pg0 = Invoke-WebRequest http://127.0.0.1:4188/api/page/0
+            if ($pg0.StatusCode -ne 200 -or $pg0.Content -notmatch '<svg') { throw "page 0 SVG failed" }
+            Write-Host "Windows web-only smoke checks passed ($($comp.page_count) pages in $($comp.duration_ms) ms)"
+          } finally {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }

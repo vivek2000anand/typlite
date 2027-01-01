@@ -125,3 +125,32 @@ Running log of engineering and UX trade-offs made during Typlite development, al
   ],
   [Leaves >70% of CPU cores and scheduler priority exclusively available to WebView2 and the editor UI during compilation while preserving fast in-process incremental Typst compilation.]
 )
+
+== 2027-01-01: Cross Platform Local Browser Mode
+
+#decision(
+  "15. Pure Rust local browser mode on Linux and macOS vs. cross platform tao/wry",
+  [Placed `tao`, `wry`, `rfd`, and `png` under `[target.'cfg(windows)'.dependencies]` behind the `desktop` feature so Linux and macOS compile with zero GUI libraries and launch in Chrome or Firefox via the local loopback server.],
+  [
+    (a) Compiling `tao`/`wry`/`rfd` natively on macOS (WKWebView) and Linux (WebKitGTK) without hardware to test WebKit quirks, macOS menu bar shortcuts, or Gatekeeper signing.
+    (b) Making `default = []` so Windows requires `--features desktop`.
+  ],
+  [Targeting Chrome and Firefox avoids untested WebKit `contenteditable` bugs and Linux GTK3 packaging friction, while keeping plain `cargo build --release` effortless on every OS (native desktop on Windows, pure web binary on Linux and macOS).]
+)
+
+#decision(
+  "16. Server side Folder Browser modal vs. plain text path prompts in web mode",
+  [Added `GET /api/fs/list` and a compact Folder Browser modal (`#modal-folder-browser`) with `~` expansion, `.typ` badges, quick jumps, and an editable path input, while routing `+ Add Images` through a hidden `<input type="file">`.],
+  [
+    (a) Bare `window.prompt()` text inputs for project paths.
+    (b) Keeping `rfd` enabled in web mode (breaks on macOS inside `spawn_blocking` and drags in GTK3 on Linux).
+  ],
+  [Browsers hide real local directory paths from `<input webkitdirectory>`, so a lightweight loopback directory browser gives users clickable navigation plus instant path pasting without any OS GUI library.]
+)
+
+#decision(
+  "17. Using browser pickers in Windows --web mode too (`native_dialogs = false`)",
+  [Set `RuntimeCapabilities::native_dialogs` to `false` whenever running in web mode (including `typlite.exe --web` on Windows) and returned HTTP `501` on `/api/dialog/*`.],
+  [Keeping Win32 `rfd` popups active during Windows `--web` runs.],
+  [Matching behavior across Windows `--web` and Linux/macOS web builds lets Windows development verify the exact cross platform browser UX directly in Chrome and Firefox.]
+)

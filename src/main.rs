@@ -1,4 +1,4 @@
-#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows, feature = "desktop"), windows_subsystem = "windows")]
 
 mod compiler;
 mod env_info;
@@ -12,10 +12,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+#[cfg(all(windows, feature = "desktop"))]
 use tao::dpi::LogicalSize;
+#[cfg(all(windows, feature = "desktop"))]
 use tao::event::{Event, WindowEvent};
+#[cfg(all(windows, feature = "desktop"))]
 use tao::event_loop::{ControlFlow, EventLoop};
+#[cfg(all(windows, feature = "desktop"))]
 use tao::window::WindowBuilder;
+#[cfg(all(windows, feature = "desktop"))]
 use wry::WebViewBuilder;
 
 struct CliArgs {
@@ -27,7 +32,7 @@ struct CliArgs {
 
 fn parse_args() -> CliArgs {
     let mut project_path = None;
-    let mut web_only = false;
+    let mut web_only = !cfg!(all(windows, feature = "desktop"));
     let mut no_open = false;
     let mut port = 0u16;
 
@@ -44,14 +49,21 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--help" | "-h" => {
+                let default_mode = if cfg!(all(windows, feature = "desktop")) {
+                    "native desktop window (or --web for browser mode)"
+                } else {
+                    "local browser mode (opens in your default browser)"
+                };
                 println!(
-                    "typlite {} — Lightweight local Typst editor\n\n\
+                    "typlite {} — Lightweight local Typst editor\n\
+                     Default mode: {}\n\n\
                      USAGE:\n  typlite [PROJECT_DIR_OR_MAIN_TYP] [OPTIONS]\n\n\
                      OPTIONS:\n  --web, -w       Serve in your default web browser instead of native window\n  \
                      --port, -p <N>  Bind to a specific localhost port (default: ephemeral)\n  \
-                     --no-open       With --web, do not auto-open the browser\n  \
+                     --no-open       In web mode, print the URL without auto-opening a browser tab\n  \
                      --help, -h      Show this help message",
-                    env!("CARGO_PKG_VERSION")
+                    env!("CARGO_PKG_VERSION"),
+                    default_mode
                 );
                 std::process::exit(0);
             }
@@ -72,9 +84,10 @@ fn parse_args() -> CliArgs {
 
 fn main() {
     let args = parse_args();
+    let runtime = state::RuntimeCapabilities::detect(args.web_only);
 
     // Cap Rayon's global pool before any threads spawn so Typst compilation never saturates
-    // all logical cores and starves the native window or WebView2 editor UI on Windows.
+    // all logical cores and starves the native window or browser UI.
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -94,6 +107,7 @@ fn main() {
         }
     };
 
+    #[cfg(all(windows, feature = "desktop"))]
     let project_name = project_root
         .file_name()
         .and_then(|s| s.to_str())
@@ -102,9 +116,11 @@ fn main() {
 
     let (port_tx, port_rx) = mpsc::channel::<Result<SocketAddr, String>>();
     let bind_port = args.port;
+    let is_web_mode = args.web_only;
+    let server_runtime = runtime.clone();
 
     // Spin up local loopback Axum HTTP + WebSocket server on a background Tokio runtime
-    std::thread::Builder::new()
+    let server_handle = std::thread::Builder::new()
         .name("typlite-server".to_string())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -114,10 +130,11 @@ fn main() {
                 .expect("failed to build Tokio runtime");
 
             rt.block_on(async move {
-                let (app_state, watcher_rx) = state::AppState::new(project_root, main_override);
+                let (app_state, watcher_rx) =
+                    state::AppState::new(project_root, main_override, server_runtime);
                 app_state.spawn_watcher_loop(watcher_rx);
 
-                // Kick off initial warm compile immediately while window initializes
+                // Kick off initial warm compile immediately while window/browser initializes
                 let warm_state = app_state.clone();
                 tokio::spawn(async move {
                     let compile = warm_state.engine.compile(None, false).await;
@@ -141,7 +158,16 @@ fn main() {
                     }
                 };
                 let _ = port_tx.send(Ok(addr));
-                let _ = axum::serve(listener, router).await;
+                if is_web_mode {
+                    let _ = axum::serve(listener, router)
+                        .with_graceful_shutdown(async {
+                            let _ = tokio::signal::ctrl_c().await;
+                            println!("\nStopping Typlite server...");
+                        })
+                        .await;
+                } else {
+                    let _ = axum::serve(listener, router).await;
+                }
             });
         })
         .expect("failed to spawn server thread");
@@ -159,20 +185,24 @@ fn main() {
     };
 
     let url = format!("http://{addr}/");
-    println!("Typlite running at {url}");
+    println!("Typlite {} ({}) running at {url}", env!("CARGO_PKG_VERSION"), runtime.mode);
 
-    if args.web_only {
+    if is_web_mode {
+        println!("Press Ctrl+C to stop.");
         if !args.no_open {
-            let _ = open::that(&url);
+            if let Err(err) = open::that(&url) {
+                eprintln!("Could not auto-open browser ({err}). Open {url} manually in Chrome or Firefox.");
+            }
         }
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
+        let _ = server_handle.join();
+        return;
     }
 
+    #[cfg(all(windows, feature = "desktop"))]
     launch_native_window(&url, &format!("Typlite — {project_name}"));
 }
 
+#[cfg(all(windows, feature = "desktop"))]
 fn launch_native_window(url: &str, title: &str) {
     let event_loop = EventLoop::new();
     let mut wb = WindowBuilder::new()

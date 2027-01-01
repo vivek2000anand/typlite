@@ -12,14 +12,26 @@ pub struct SelfWriteGuard {
 }
 
 impl SelfWriteGuard {
+    fn normalize_key(rel_path: &str) -> String {
+        let normalized = rel_path.replace('\\', "/");
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            normalized.to_ascii_lowercase()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            normalized
+        }
+    }
+
     pub fn mark_written(&self, rel_path: &str) {
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(rel_path.replace('\\', "/").to_ascii_lowercase(), Instant::now());
+            map.insert(Self::normalize_key(rel_path), Instant::now());
         }
     }
 
     pub fn is_recent_self_write(&self, rel_path: &str) -> bool {
-        let key = rel_path.replace('\\', "/").to_ascii_lowercase();
+        let key = Self::normalize_key(rel_path);
         let Ok(mut map) = self.inner.lock() else {
             return false;
         };
@@ -123,4 +135,17 @@ fn relative_if_interesting(root: &Path, path: &Path) -> Option<String> {
         return None;
     }
     Some(rel_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_write_guard_tracks_recent_writes() {
+        let guard = SelfWriteGuard::default();
+        assert!(!guard.is_recent_self_write("sections/method.typ"));
+        guard.mark_written("sections\\method.typ");
+        assert!(guard.is_recent_self_write("sections/method.typ"));
+    }
 }

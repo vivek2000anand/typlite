@@ -857,8 +857,8 @@
         return;
       }
 
-      // Ctrl+/ => toggle line comment
-      if (e.ctrlKey && e.key === "/") {
+      // Ctrl+/ or Cmd+/ => toggle line comment
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
         e.preventDefault();
         this._toggleComment();
         return;

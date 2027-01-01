@@ -207,9 +207,20 @@ pub fn probe_system_typst(configured_path: &str) -> SystemCliInfo {
         candidates.push(PathBuf::from(configured_path.trim()));
     }
     candidates.push(PathBuf::from("typst"));
+    #[cfg(windows)]
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join("tools").join("typst.exe"));
         candidates.push(home.join(".cargo").join("bin").join("typst.exe"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".cargo").join("bin").join("typst"));
+            candidates.push(home.join(".local").join("bin").join("typst"));
+            candidates.push(home.join("tools").join("typst"));
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/typst"));
+        candidates.push(PathBuf::from("/usr/local/bin/typst"));
     }
 
     for cand in candidates {

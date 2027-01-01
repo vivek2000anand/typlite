@@ -72,7 +72,7 @@
   line(length: 40%, stroke: 1.5pt + accent)
   v(1.2em)
   text(size: 10pt, fill: muted)[
-    Living state, architecture reference, taste & design decisions, and chronological change logs for `typlite` (Rust + Typst 0.15.1 + WebView2).
+    Living state, architecture reference, taste & design decisions, and chronological change logs for `typlite` (Rust + Typst 0.15.1, native WebView2 on Windows and local browser mode on macOS and Linux).
   ]
   v(1fr)
   text(size: 9pt, fill: muted)[

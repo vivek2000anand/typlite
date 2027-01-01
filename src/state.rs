@@ -10,6 +10,31 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RuntimeCapabilities {
+    pub mode: String,         // "desktop" | "web"
+    pub platform: String,     // "windows" | "macos" | "linux"
+    pub native_dialogs: bool, // true only in native Windows desktop mode
+}
+
+impl RuntimeCapabilities {
+    pub fn detect(web_mode: bool) -> Self {
+        let platform = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            "linux"
+        };
+        let has_native_desktop = cfg!(all(windows, feature = "desktop")) && !web_mode;
+        Self {
+            mode: if has_native_desktop { "desktop" } else { "web" }.to_string(),
+            platform: platform.to_string(),
+            native_dialogs: has_native_desktop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProjectSnapshot {
     pub root: String,
     pub name: String,
@@ -18,6 +43,7 @@ pub struct ProjectSnapshot {
     pub images: Vec<ImageAsset>,
     pub recent_projects: Vec<String>,
     pub initial_file: String,
+    pub runtime: RuntimeCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,12 +78,14 @@ pub struct AppState {
     pub write_guard: SelfWriteGuard,
     pub events: broadcast::Sender<WsEvent>,
     pub watcher_tx: mpsc::UnboundedSender<Vec<String>>,
+    pub runtime: RuntimeCapabilities,
 }
 
 impl AppState {
     pub fn new(
         root: PathBuf,
         initial_main_override: Option<String>,
+        runtime: RuntimeCapabilities,
     ) -> (Self, mpsc::UnboundedReceiver<Vec<String>>) {
         let mut settings = load_project_settings(&root);
         if let Some(ov) = initial_main_override {
@@ -87,6 +115,7 @@ impl AppState {
             write_guard,
             events,
             watcher_tx,
+            runtime,
         };
 
         (state, watcher_rx)
@@ -109,6 +138,7 @@ impl AppState {
             images,
             recent_projects: ctx.recent_projects.clone(),
             initial_file: ctx.settings.main_file.clone(),
+            runtime: self.runtime.clone(),
         }
     }
 

@@ -2,8 +2,8 @@ use crate::compiler::{BuildResult, CompileResult};
 use crate::env_info::{build_with_system_cli, collect_env_info};
 use crate::icon::{ICON_ICO_BYTES, ICON_SVG};
 use crate::project::{
-    normalize_rel_path, safe_join, save_project_settings, scaffold_project, scan_project_tree,
-    ProjectSettings,
+    expand_user_path, list_subdirectories, normalize_rel_path, safe_join, save_project_settings,
+    scaffold_project, scan_project_tree, ProjectSettings,
 };
 use crate::state::{AppState, ProjectSnapshot, WsEvent};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -57,10 +57,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jump/to-preview", post(api_jump_to_preview))
         .route("/api/jump/to-source", post(api_jump_to_source))
         .route("/api/complete", post(api_complete))
-        // Versions, environment, settings & native dialogs
+        // Versions, environment, settings, folder browser & native dialogs
         .route("/api/env", get(api_get_env))
         .route("/api/settings", get(api_get_settings))
         .route("/api/settings", put(api_put_settings))
+        .route("/api/fs/list", get(api_fs_list))
         .route("/api/dialog/open-folder", post(api_dialog_open_folder))
         .route("/api/dialog/new-project", post(api_dialog_new_project))
         .route("/api/dialog/add-images", post(api_dialog_add_images))
@@ -144,7 +145,11 @@ async fn api_open_project(
     State(state): State<AppState>,
     Json(req): Json<OpenProjectReq>,
 ) -> Response {
-    let p = PathBuf::from(req.path.trim());
+    let trimmed = req.path.trim();
+    if trimmed.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Folder path cannot be empty");
+    }
+    let p = expand_user_path(trimmed);
     match state.switch_project(p).await {
         Ok((project, compile)) => Json(ProjectWithCompile { project, compile }).into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
@@ -166,7 +171,11 @@ async fn api_create_project(
     State(state): State<AppState>,
     Json(req): Json<CreateProjectReq>,
 ) -> Response {
-    let dir = PathBuf::from(req.path.trim());
+    let trimmed = req.path.trim();
+    if trimmed.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Project path cannot be empty");
+    }
+    let dir = expand_user_path(trimmed);
     if let Err(e) = scaffold_project(&dir, &req.template) {
         return json_err(StatusCode::BAD_REQUEST, e);
     }
@@ -758,7 +767,37 @@ async fn api_put_settings(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct FsListQuery {
+    path: Option<String>,
+    #[serde(default)]
+    show_hidden: bool,
+}
+
+async fn api_fs_list(State(state): State<AppState>, Query(q): Query<FsListQuery>) -> Response {
+    let project_root = { state.ctx.read().await.root.clone() };
+    let target = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => expand_user_path(raw),
+        None => project_root
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| project_root.clone()),
+    };
+    match list_subdirectories(&target, &project_root, q.show_hidden) {
+        Ok(listing) => Json(listing).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[cfg(all(windows, feature = "desktop"))]
 async fn api_dialog_open_folder(State(state): State<AppState>) -> Response {
+    if !state.runtime.native_dialogs {
+        return json_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native OS dialogs are disabled in web mode; use /api/fs/list and /api/project/open",
+        );
+    }
     let start_dir = { state.ctx.read().await.root.clone() };
     let picked = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
@@ -784,17 +823,33 @@ async fn api_dialog_open_folder(State(state): State<AppState>) -> Response {
     }
 }
 
+#[cfg(not(all(windows, feature = "desktop")))]
+async fn api_dialog_open_folder() -> Response {
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "Native OS dialogs are unavailable in web-only builds; use /api/fs/list and /api/project/open",
+    )
+}
+
 #[derive(Deserialize)]
+#[cfg_attr(not(all(windows, feature = "desktop")), allow(dead_code))]
 struct DialogNewProjectReq {
     name: String,
     #[serde(default = "default_template")]
     template: String,
 }
 
+#[cfg(all(windows, feature = "desktop"))]
 async fn api_dialog_new_project(
     State(state): State<AppState>,
     Json(req): Json<DialogNewProjectReq>,
 ) -> Response {
+    if !state.runtime.native_dialogs {
+        return json_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native OS dialogs are disabled in web mode; use /api/project/create",
+        );
+    }
     let safe_name = sanitize_filename(&req.name);
     if safe_name.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "Project name cannot be empty");
@@ -837,7 +892,22 @@ async fn api_dialog_new_project(
     }
 }
 
+#[cfg(not(all(windows, feature = "desktop")))]
+async fn api_dialog_new_project(Json(_req): Json<DialogNewProjectReq>) -> Response {
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "Native OS dialogs are unavailable in web-only builds; use /api/project/create",
+    )
+}
+
+#[cfg(all(windows, feature = "desktop"))]
 async fn api_dialog_add_images(State(state): State<AppState>) -> Response {
+    if !state.runtime.native_dialogs {
+        return json_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native OS dialogs are disabled in web mode; use /api/images/upload",
+        );
+    }
     let (root, images_dir) = {
         let ctx = state.ctx.read().await;
         (ctx.root.clone(), ctx.settings.images_dir.clone())
@@ -889,6 +959,14 @@ async fn api_dialog_add_images(State(state): State<AppState>) -> Response {
         "images": images,
     }))
     .into_response()
+}
+
+#[cfg(not(all(windows, feature = "desktop")))]
+async fn api_dialog_add_images() -> Response {
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "Native OS dialogs are unavailable in web-only builds; use /api/images/upload",
+    )
 }
 
 #[derive(Deserialize)]
@@ -943,7 +1021,16 @@ async fn api_reveal(State(state): State<AppState>, Json(req): Json<RevealReq>) -
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(&target_path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             open::that(target_path.parent().unwrap_or(&target_path)).map_err(|e| e.to_string())
         }
